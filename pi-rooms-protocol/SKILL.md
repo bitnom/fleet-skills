@@ -124,10 +124,11 @@ you are blocked on something only another agent or the operator can supply,
 when another agent is blocked or waiting for your response, or at a real
 inflection point such as a completed deliverable, a material scope/status
 change, a handoff, an authorization boundary, or a final/milestone report —
-and when it is the operator's item, file it with the `unblock` skill as a page
-ask, not a DM. A blocker you can clear yourself by acting, retrying, or
-choosing a defensible default is not a reason to message anyone. A quiet lane
-is preferred to a stream of granular progress messages.
+and when it is the operator's item, a leader files it with the `unblock` skill
+as a page ask, not a DM, and a worker says it to its leader and carries on. A
+blocker you can clear yourself by acting, retrying, or choosing a defensible
+default is not a reason to message anyone. A quiet lane is preferred to a stream
+of granular progress messages.
 
 ## Rooms
 

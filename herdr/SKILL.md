@@ -236,6 +236,28 @@ herdr agent read reviewer --source recent-unwrapped --lines 120
 
 If a wait fails or returns `blocked`, inspect `agent get` and `agent read` before deciding what input to send. A timeout or stalled response does not prove the prompt was never delivered; do not blindly submit it again. Use the pane surface only when raw terminal control is intentional.
 
+### Monitor the lane you delegated to — never block on `herdr agent wait`
+
+`herdr agent wait <lane>` is blocking: it holds the calling turn until the lane settles. Run it
+directly from a delegation and the leader hangs instead of delegating again. Arm the wrapper
+instead — the wait runs in the background and wakes the leader:
+
+```
+monitor({ command: "herdr agent wait <lane>", description: "<lane> settled", persistent: true })
+```
+
+One notification arrives when the wait returns — the lane settled into `idle`, `done` or
+`blocked` — so a worker that finishes, or one that stops at a prompt instead of finishing, is
+noticed without the leader blocking and without polling. Arming it is part of delegating, not an
+afterthought.
+
+Keep the two waits distinct: `agent prompt --wait` and `agent wait --until blocked` are for a
+lane you are about to interact with and want an answer from now; the monitor is for a lane
+working on its own. `blocked` in that notification is Herdr's recognized approval/question
+state (see the lifecycle note above) — it never means the monitoring lane is blocked. Stop the
+monitor with `jobs action='kill'` once the report is verified and the tab closed; a
+`persistent` monitor otherwise stays armed for the session.
+
 ## Worktree lanes — the fleet spawn for code-changing workers
 
 Every worker that changes code or files in a repository starts in a worktree.

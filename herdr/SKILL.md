@@ -144,23 +144,44 @@ Whether to delegate at all is your mode's call: a leader that owns the work name
 a new tab and starts the lane there, and never turns a pane in its own tab into a
 worker. The rest of this section is that path.
 
-For an authorized new fleet lane, name its tab before launch and preserve the
-requested working directory. Check the name against reserved participants as
-specified in `lane-identity`; do not create a workspace or worktree unless the
-brief authorizes it — or a standing policy in your own instructions does, as the
-fleet's per-issue worktree policy does. Keep focus in the calling pane:
+### Spawn a code-changing worker in a worktree — the default
+
+A worker that changes code or files in a repository starts in a worktree. Run
+`herdr worktree create` first (see `## Worktree lanes`), then launch the lane in
+the root pane it returns. This is the default, not something a brief has to
+authorize: the worktree gives the lane its own branch and its own isolated tree,
+so its edits and commits cannot land in another lane's checkout. Name the tab
+before launch and check the name against reserved participants as specified in
+`lane-identity`. Keep focus in the calling pane:
 
 ```bash
-herdr tab create --workspace "$HERDR_WORKSPACE_ID" --label <unique-lane-name> --cwd "$PWD" --no-focus
+herdr worktree create --workspace "$HERDR_WORKSPACE_ID" --branch <branch> --label <unique-lane-name> [--base <ref>] --no-focus
 ```
 
-Read the tab and root-pane IDs from the creation response, not from example IDs.
-Verify the returned pane is an available interactive shell with the shell itself
-in the foreground, not an editor, command, or existing agent. Then launch the
-lane through the fleet launcher with its role and profile explicit:
+Run it from the space's primary workspace. Read the child-workspace and root-pane
+IDs from the creation response, not from example IDs. Verify the returned pane is
+an available interactive shell with the shell itself in the foreground, not an
+editor, command, or existing agent. Then launch the lane through the fleet
+launcher with its role and profile explicit:
 
 ```bash
 herdr pane run <returned-pane-id> "env PI_MODE=<leader|worker> PI_PROFILE=<same-role> PI_MODE_CONFIRM_PROJECT=1 pil"
+```
+
+### EXCEPTION — `herdr tab create` only where a worktree cannot be used
+
+`herdr tab create` is the exception, for a worker that must run somewhere Git
+does not track and that cannot be made into a worktree — a scratch directory, a
+machine-local config tree, a directory outside any repository. It is the
+exception because the lane then has no branch and no isolated tree of its own:
+its edits land in a checkout other lanes share, so they cannot be attributed to a
+branch, reviewed as a diff against a base, or discarded by removing a worktree.
+Never choose it for a directory Git tracks, and do not create a workspace tab as
+a shortcut when a worktree would do. The naming, focus, and launch rules above
+apply unchanged; only the creation command differs:
+
+```bash
+herdr tab create --workspace "$HERDR_WORKSPACE_ID" --label <unique-lane-name> --cwd "$PWD" --no-focus
 ```
 
 A bare `pil` is not a role launch: it restores the pane's default profile, which

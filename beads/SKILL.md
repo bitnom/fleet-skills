@@ -59,6 +59,20 @@ database, and creating one is the rejected rig-per-space model.
   `assignee` is the work field, and `bd update -a` / `bd create -a` take it.
   Never write a fallback chain like `assignee or owner`: because `owner` is
   never null, it silently substitutes the constant for every unassigned bead.
+- **A bead has THREE text surfaces, and the WRITE VERB selects which one.**
+  `bd note <id> "…"` appends to `notes` (documented shorthand for
+  `bd update <id> --append-notes`); `bd comment <id> "…"` appends to
+  `comments` (shorthand for `bd comments add`); and `bd update --notes`
+  **replaces the entire field** — its own help reads "replaces existing notes;
+  use --append-notes to append". So the surface is *predictable from the verb*,
+  not a guess: confirm which verb ran, then read the field that verb targets.
+  `bd show --json` returns every field at once, which is the cheap form of
+  "list every non-empty text field". A `comment_count` of 0 beside a populated
+  `notes` is a normal record, **not** a failed write. Measured 2026-11-29: a
+  landed 1,277-character correction was reported as "did not land" because it
+  had been written with `bd note` and looked for in `description` and
+  `comments`. To amend another author's framing, **append** — never
+  `bd update --notes`, which would clobber their text.
 - **`bd status` prints two different meanings of "blocked".** `Open:` is a
   bucket (open + deferred + blocked-by-status), while `Blocked:` is
   dependency-derived (`bd blocked`) and a different set from beads whose

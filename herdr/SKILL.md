@@ -149,8 +149,10 @@ worker. The rest of this section is that path.
 A worker that changes code or files in a repository starts in a worktree. Run
 `herdr worktree create` first (see `## Worktree lanes`), then launch the lane in
 the root pane it returns. This is the default, not something a brief has to
-authorize: the worktree gives the lane its own branch and its own isolated tree,
-so its edits and commits cannot land in another lane's checkout. Name the tab
+authorize: the standing policy in your own mode is what authorizes it, so a brief
+that is silent on the matter does not forbid a worktree. The worktree gives the
+lane its own branch and its own isolated tree, so its edits and commits cannot
+land in another lane's checkout. Name the tab
 before launch and check the name against reserved participants as specified in
 `lane-identity`. Keep focus in the calling pane:
 

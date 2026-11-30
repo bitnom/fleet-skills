@@ -200,6 +200,35 @@ is invisible to its own space's filter and visible to every other space's loose 
 one, fix it (`bd update <id> --add-label project:<w-id>`) rather than working around it. Do not treat
 absence of a label as permission to ignore a bead.
 
+## Linking beads together
+
+Beads link in three ways. They are all rows in the `dependencies` table, distinguished by `type` — parent/child is a link type, not a separate mechanism.
+
+- **Parent/child (nesting).** A bead is part of a larger bead. Use it when one bead is a sub-task of another. The parent is the container.
+- **Blocks (directed dependency).** A blocks B — B cannot proceed until A is done. Use it when one bead's work depends on another's completion. This drives the `is_blocked` flag.
+
+  ```bash
+  bd dep add <blocked-id> <blocker-id>        # <blocked> depends on <blocker>
+  bd dep <blocker-id> --blocks <blocked-id>   # same, from the blocker's side
+  bd dep list <id>                            # dependencies of a bead
+  bd dep tree <id>                            # dependency tree
+  bd dep cycles                               # detect dependency cycles
+  bd blocked                                  # issues blocked by a dependency
+  bd ready                                    # open work with no active blockers
+  bd graph                                    # display the dependency graph
+  ```
+
+- **Relates to (bidirectional "see also").** A and B are related, but neither blocks the other and neither is the parent. Use it when two beads are about the same thing, reference each other, or should be read together — the ClickUp relationships equivalent. It creates no hierarchy and no blocking.
+
+  ```bash
+  bd dep relate <id1> <id2>                   # bidirectional relates_to link
+  bd dep unrelate <id1> <id2>                 # remove it
+  ```
+
+  Note: `relates_to` exists in the CLI but had never been used in this fleet (zero rows as of 2026-11-30) — it is available, not yet proven in practice.
+
+**Which link to use:** parent/child when one bead is a sub-task of another; blocks when one bead cannot proceed until another is done; relates_to when two beads are connected but neither blocks nor contains the other. Do not use parent/child for "related to" — that creates a false hierarchy.
+
 ## What Belongs In Beads
 
 **Default to Beads whenever work is durable, shared, or resumable.** Before starting substantive project work, search for and inspect its bead, then claim it. Add progress, blockers, dependencies, decisions and handoffs to the existing record; create a correctly labeled bead when durable work has no tracker entry yet. Treat local TODOs as execution checklists only, not project status. Close only after checking the artifact and record the evidence in the close reason.

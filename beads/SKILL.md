@@ -156,6 +156,22 @@ bd create "Short title" --labels project:<w-id> --description="Why this exists a
 bd close <id> --reason="Completed"
 ```
 
+### Before you brief: is it already landed?
+
+A bead whose artifacts exist is not a bead whose work is undone. Check **content**, not commit ancestry.
+Measured 2026-12-02 on `swarm-c0l.11`: `git merge-base --is-ancestor <append-tip> HEAD` returned false
+for both append commits, which reads as "not integrated". It is the wrong question. The commits reach
+no ref on this branch because the change travelled through a **git-subrepo** — it went up to the
+subrepo's upstream and came back in a `git subrepo pull`, so `HEAD` carries the bytes under a different
+commit. `git diff <append-tip> HEAD -- <its files>` was empty; every added phrase was present.
+
+- Ancestry answers *"which commits reach this ref"*. It does not answer *"is this change present"*.
+- For subrepo-borne work the integration test is **content equivalence**: `git diff <tip> HEAD --
+  <the files it touched>` empty, plus its distinctive added lines found in `HEAD`.
+- A lane that finds its brief already satisfied should **stop and say so**. Do not commit an empty
+  marker to make a handoff look complete — a no-op commit manufactures history and makes an unintegrated
+  bead indistinguishable from an integrated one.
+
 ### Closing: a second close is a silent no-op
 
 `bd close <id> --reason "X"` on an **already-closed** bead does nothing, and says it worked.

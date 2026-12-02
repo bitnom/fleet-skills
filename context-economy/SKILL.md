@@ -49,3 +49,12 @@ Thresholds: >20% moderate, >30% moderate-high, >40% high, >50% very high. Above 
 ## Do not build what was not asked
 
 Never build a verification harness, test suite, or checker the task did not request. Verify stated properties with the shortest command that measures them, and spend the saved steps on the task. If saving a step risks a wrong result, spend the step: efficiency never outranks correctness, a failing check, or anything the task explicitly asks you to produce.
+
+## A probe can outlive its kill
+
+One probe, two measured failures. A recursive `glob.glob(..., recursive=True)` over `~/.local/state` spun for **90 minutes at 97.6% of a core** with `syscr: 79` and 548 KB read — it was walking a symlink cycle in userspace, so "it is not doing I/O" was not evidence of idleness. And `jobs kill` returned without killing it: the job stayed `▶ bg` and the python3 kept burning a core for the rest of the hour.
+
+- **Never glob recursively over a large tree.** Scope to the directory that holds the record, or use `find -maxdepth`. A recursive glob over symlinked trees can cycle forever.
+- **A kill returns a claim about the call, not about the process.** Confirm death from the field (`kill -0 <pid>`, `ps`), and signal the pid you measured — never a command-line pattern.
+- **A background probe is often the thing you are measuring.** When attributing load or CPU, read the /proc parent chain before naming an owner: the top-N entry may be your own instrument, and it will not appear in any lane list.
+- **A killed job can report its own death late** — a `killed` status arriving 90 minutes after the kill means the status was never the evidence. The field is.

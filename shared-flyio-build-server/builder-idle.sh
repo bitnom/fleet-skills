@@ -50,7 +50,11 @@
 # USAGE
 #   builder-idle            run the watchdog in the foreground (mostly for testing)
 #   builder-idle --once     take one sample, report, and exit (no stop)
-#   builder-idle --status    print the current verdict as JSON
+#   builder-idle --status    print the current verdict as JSON: verdict,
+#                            idleSeconds, grace, procs, leaseCount. `procs`
+#                            and `leaseCount` are the two fields that are direct
+#                            evidence of a user rather than inference; a host-side
+#                            consumer must not read an absent/null leaseCount as 0.
 #
 # ENV: IDLE_GRACE (seconds of confirmed idleness before stopping, default 900),
 #      IDLE_INTERVAL (sample period, default 60), BUILDER_STATE_DIR,
@@ -468,8 +472,23 @@ case "${1:-}" in
         # It is computed here rather than reused from verdict() because verdict() runs
         # in a command substitution, so its variables do not survive the subshell.
         procs=$(build_processes | tr '\n' ',' | sed 's/,$//')
-        printf '{"verdict":"%s","idleSeconds":%s,"grace":%s,"procs":"%s","time":"%s"}\n' \
-            "$v" "$idle_for" "$GRACE" "$procs" "$(iso)"
+        # `leaseCount` is the second piece of direct evidence, and it is reported
+        # here for the same reason `procs` is: the host supervisor has to tell
+        # "nobody is using this" from "nobody is using this YET" without a second
+        # round trip, and `leased` -- a flock probe -- cannot say it. A lock held
+        # by a child that outlived its recorded holder is `leased:true` with zero
+        # records, which is nothing anybody can be named for.
+        #
+        # `null` when builder-state is absent rather than `0`: zero is a claim
+        # that there are no leases, and a box that cannot report them has not
+        # earned it. A consumer reading the field must treat null as unknown.
+        leases=null
+        if command -v builder-state >/dev/null 2>&1; then
+            facts=$(lease_facts) || facts=""
+            [ -n "$facts" ] && leases=${facts%% *}
+        fi
+        printf '{"verdict":"%s","idleSeconds":%s,"grace":%s,"procs":"%s","leaseCount":%s,"time":"%s"}\n' \
+            "$v" "$idle_for" "$GRACE" "$procs" "$leases" "$(iso)"
         exit 0
         ;;
 esac

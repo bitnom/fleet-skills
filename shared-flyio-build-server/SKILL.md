@@ -292,16 +292,25 @@ invocations across sessions with stop paths that nobody reliably ran. It is now 
 | Piece | Where |
 | --- | --- |
 | timer + unit | `~/.config/systemd/user/starla-build-server-supervise.{timer,service}` |
-| the supervisor | `apps/starla-staging/scripts/build-server-supervise.sh`, every 5 minutes |
+| the supervisor | source of truth is `build-server-supervise.sh` in this skill; the unit runs the installed copy at `apps/starla-staging/scripts/build-server-supervise.sh` every 5 minutes, and `apps/starla/scripts/` carries the versioned twin |
 | the verdict | `builder-idle --status`, computed **on the box** |
 | transport repair | `apps/starla-staging/scripts/ensure-build-transport.sh` |
+
+The three copies of the supervisor (this skill, `apps/starla/scripts`, and the
+installed `apps/starla-staging/scripts` the timer actually executes) are held
+byte-identical by `test/verify-build-server-supervise.sh`, which compares their
+sha256 and fails when one is edited alone. A stop path the timer does not run is
+a file, not a control.
 
 There used to be a second, independent stop path (the retired
 `fly-builder-idle-stop`, 15-minute timer, now disabled): two opinions about
 idleness is a hazard disguised as redundancy, and it lived in a directory that is
 in no repo. Its one unique signal — filesystem churn — is now part of the box's
-verdict. There is one authority, and it stops the machine only when all four
-answers say idle:
+verdict. There is one authority, and it stops the machine when all four answers
+say idle -- plus the two escalations further down (unreachable, and reachable but
+unprovable). Those two exist because every condition below needs the box to
+answer *usefully*, and a box that answers uselessly, or not at all, is the case
+that billed for weeks:
 
 1. **`builder-state park` succeeds** — no builder-state lease is held. A lease is
    also **aged** (`LEASE_START_GRACE`, 180s): past that with no compile and no
@@ -359,6 +368,21 @@ than lengthening the grace.
 Three things here were fixed only after they bit, and each restored the same
 billing leak in a different disguise:
 
+- **A REACHABLE box that proves nothing is an escalation, not evidence.** The stop
+  conditions were `idle`, `wedged`, `ssh-unusable` and `no-usable-verdict`, so a box
+  that stayed reachable and answered `cpu-active` matched none of them -- because
+  reachability was being read as proof of work. Measured 2026-11-02: the box answered
+  `cpu-active` at load 0.06 with no compiler process and no lease, since the CPU
+  delta it sampled was the cost of its own `/data` scan, and it billed until a human
+  ran `build-server.sh park`. The rule now: reachability decides whether it is safe
+  to **wait**, never whether it is safe to leave **running**. `cpu-active` or
+  `warmup` with no named process and no lease record escalates after
+  `UNVERIFIED_SECONDS` (default 1800s) exactly as `ssh-unusable` does after
+  `UNUSABLE_SECONDS`, at `user.err`. A named process or a held `leaseCount` clears
+  the clock, so a build that starts inside the window still wins. `builder-idle
+  --status` reports `leaseCount` for this (`null`, not 0, when it cannot read
+  leases): everything the supervisor needs is in that one line.
+
 - **"Unreachable" is not a no-op, and the transport is a prerequisite.** The box
   is reached only over its own `/48`, carried by a WireGuard interface (`ds`)
   that is **disabled at boot**; `fly-personal` is a different `/48` and looks like
@@ -392,6 +416,30 @@ billing leak in a different disguise:
   churn window must reach the trees: lanes live at
   `/data/builds/lanes/<lane>/<hash>` and starla builds at
   `/data/projects/<slug>/builds`, so both roots are scanned.
+
+**A state this supervisor cannot read is not a stopped box.** Every stop path
+begins with `State: started`, and `state()` used to swallow flyctl's stderr, so a
+broken credential and a stopped machine gave the same answer: empty. Measured
+2026-12-03: `flyctl machine status` had been failing with "no access token
+available" since 2026-11-11 and the supervisor logged `machine unknown; nothing to
+do` on **3,098 consecutive polls** — 25 days with no stop authority — while
+`journalctl` showed a tidy no-op every five minutes. The read now returns a status
+as well as a value: unreadable for `STATE_BLIND_SECONDS` (600s) alerts at
+`user.err` naming the reason and the remedy (`flyctl auth whoami` from the
+timer's account, or FLY_APP/FLY_MACHINE), throttled to one alert an hour because a
+credential is not something the script can fix and 288 lines a day is not an alert.
+The credential itself is an operator action: a token stored in `~/.fly/config.yml`
+that works as `FLY_ACCESS_TOKEN` but is not read by `flyctl` cannot be repaired
+headlessly (`flyctl auth login` refuses without a TTY, measured).
+
+**Prove the decision without spending anything.** `build-server-supervise.sh
+--what-would-it-do` (older alias: `--dry-run`) reads the verdict, advances the
+local grace timers and logs what it would do — including "would stop … for
+Ns" — and touches nothing else. It deliberately does **not** run
+`ensure-build-transport.sh` or `build-server.sh sync`: a "what would it do" that
+repairs a live tunnel is not a dry run. `test/verify-build-server-supervise.sh`
+uses the same flag shape against stubbed `flyctl`/`ssh`, so both the decision and
+the no-side-effects promise are asserted rather than read.
 
 **cargo-remote-3000 0.5.0 and later do not take builder-state leases.** The tool
 leases its own lane (`<lane>/<hash>.lock`), which the host cannot see, so answers

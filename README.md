@@ -40,19 +40,20 @@ ln -sfn ~/Code/fleet-skills/<name> ~/.agents/skills/<name>
 | `pi-persist-usage` | `~/.agents/skills/pi-persist-usage` |
 | `agents-cron` | `~/.agents/skills/agents-cron` |
 | `subrouter-provider-ops` | `~/.agents/skills/subrouter-provider-ops` |
-| `llm-provider-benchmark` | `~/.agents/skills/llm-provider-benchmark` |
 | `mcpdo` | `~/.agents/skills/mcpdo` |
 
 `mcpdo` is upstream-owned by `modelcontextprotocol/inspector`; its `repo` row in `skills/skills.tsv`
 lets `skills-sync.sh` install it from that source wherever no checkout exists.
 
-`subrouter-provider-ops` and `llm-provider-benchmark` arrived here on 2026-11-10 from the
-load path itself: both were hand-authored straight into `~/.agents/skills` as plain
-directories, with no history to diff and no copy anywhere else. This tree is now their
-home, and both have a `repo` row in `skills/skills.tsv` so `skills-sync.sh install`
-links them on any host. The load-path directories are still real directories until that
-link replaces them — a follow-up for the parent of the FT-15 change, not part of the
-copy itself.
+`subrouter-provider-ops` arrived here on 2026-11-10 from the load path itself: it was
+hand-authored straight into `~/.agents/skills` as a plain directory, with no history to
+diff and no copy anywhere else. This tree is now its home, and it has a `repo` row in
+`skills/skills.tsv` so `skills-sync.sh install` links it on any host.
+
+`llm-provider-benchmark` moved the other way on 2026-12-03: benchmarking providers is an
+Overlord concern, not a fleet-wide one, so it now lives at
+`~/.overlord/skills/llm-provider-benchmark` (mirrored at `home/.overlord/skills/` in this
+repo) and is no longer installed as a fleet skill.
 
 Two fleet-authored skills deliberately live elsewhere, because the convention is "the repo it belongs
 to", and they belong to a space or a package rather than to the fleet at large:

@@ -299,6 +299,19 @@ The worktree is a different project root, so an unconfirmed project mode drops
 the space half of the contract. Remove the checkout with `herdr worktree
 remove --workspace <worktree-workspace-id>` when done.
 
+**A bare `pi` is not a lane launch either.** `pi` starts with no role env and
+exits, and rez then records and hibernates the lane it was watching: the pane
+looks spawned, the lane does nothing. Measured 2026-12-03 by two agents
+independently — one lane was hibernating within a minute of a bare-`pi` start
+(`source: rez`), and one spawned through `spawn-lane` sat asleep with
+`queued=0` and zero assistant messages, so the brief never arrived. Launch
+through `pil`/`spawn-lane` **and then read the pane** before believing the lane
+has work: `first prompt submitted` is the launcher accepting a request, not the
+lane running a turn. A lane with no assistant message and `queued=0` is not
+working — wake it (`rez wake <lane>`) and deliver the brief with
+`herdr agent prompt <pane> "$(cat brief)"`, since a rooms DM does not start a
+turn for a lane whose turn has ended.
+
 ## Run an ordinary command in another pane
 
 Create a sibling pane with the same geometry rule, preserve the caller's working directory, and keep user focus unchanged:

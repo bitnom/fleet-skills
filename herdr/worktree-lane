@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""worktree-lane — the one worker-creation flow, with the backends as data.
+
+The fleet has two ways to give a code-changing worker its own checkout, and only
+one of them is discoverable from the herdr skill:
+
+  git  `herdr worktree create --workspace <parent> --branch <b> --label <l>`
+       creates the worktree, its workspace, its tab and its root pane in one
+       response (src/apps/herdr/src/worktree.rs:239).
+  jj   `jw add <name>` creates the Jujutsu workspace; a Herdr container is then
+       surfaced with `herdr workspace create --cwd <path>` (jj-waltz owns both;
+       docs/fleet-model/jj-workspace-rules.md).
+
+Neither creator can do the other's job, and getting it wrong is SILENT: a plain
+`git worktree add` in a jj repo succeeds, `git worktree list` shows the tree, and
+`jj workspace list` never learns about it — `jj st` in that tree answers
+"There is no jj repo in \".\"". So this flow decides the backend before it creates
+anything, refuses when the checkout's own marker disagrees with the choice, and
+then runs ONE spawn step for both.
+
+Everything backend-specific lives in worktree-backends.json beside this file:
+the marker, the detect probe, the create/locate/surface/remove argv, the flag
+mappings and the response pointers. This file has no `if backend == ...`.
+
+Usage:
+  worktree-lane --name <lane> [--label <text>] [--branch <branch>] [--role worker|leader]
+                [--base <ref>] [--parent-workspace <id>] [--cwd <path>]
+                [--backend auto|git|jj] [--plan] [--json]
+
+  worktree-lane --remove --workspace-id <id> [--name <lane>] [--plan]
+
+  --plan   print the resolved plan as JSON and change nothing. Safe by default for
+           review and for the gate; execution requires the flag's absence.
+  --name   the lane's identity, used as the git branch when --branch is absent,
+           the jj workspace name, and the label default.
+  --role   worker (default) or leader; sets both PI_MODE and PI_PROFILE.
+
+Exit: 0 done or planned, 1 refused/failed, 2 usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_DATA = HERE / "worktree-backends.json"
+PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
+
+
+def fail(message: str, code: int = 1) -> "NoReturn":  # noqa: F821
+    print(f"worktree-lane: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def load_data(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        fail(f"backend data missing at {path}")
+    except json.JSONDecodeError as exc:
+        fail(f"backend data at {path} is not valid JSON: {exc}")
+    if not isinstance(data.get("backends"), list) or not data["backends"]:
+        fail(f"backend data at {path} declares no backends")
+    if not isinstance(data.get("spawn"), list):
+        fail(f"backend data at {path} declares no shared spawn argv")
+    return data
+
+
+def find_marker(cwd: Path, backends: list[dict[str, Any]]) -> tuple[str, Path] | None:
+    """The nearest ancestor that carries a backend marker, and which backend owns it.
+
+    Nearest wins: a jj workspace root carries .jj even when it also carries .git
+    (a colocated repo), and a linked git worktree carries .git but never .jj,
+    because .jj is not copied into a plain git worktree (measured 2026-12-03).
+    """
+    markers = {b["marker"]: b["id"] for b in backends if b.get("marker")}
+    for directory in (cwd, *cwd.parents):
+        hits = [markers[m] for m in markers if (directory / m).exists()]
+        if hits:
+            # prefer the jj marker when a root carries both; that is what "colocated" is.
+            return ("jj" if "jj" in hits else hits[0]), directory
+    return None
+
+
+def run_argv(argv: list[str], cwd: Path, capture: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        cwd=str(cwd),
+        text=True,
+        capture_output=capture,
+    )
+
+
+def expand(argv: list[str], values: dict[str, str], keep: set[str] = frozenset()) -> list[str]:
+    """Substitute {placeholders}. `keep` names placeholders to leave literal (plan mode)."""
+    out: list[str] = []
+    for token in argv:
+        def sub(match: re.Match[str]) -> str:
+            key = match.group(1)
+            if key in keep:
+                return match.group(0)
+            if key not in values:
+                fail(f"backend data needs {{{key}}} and the caller did not supply it")
+            return values[key]
+
+        out.append(PLACEHOLDER.sub(sub, token))
+    return out
+
+
+def response_value(payload: str, pointer: str | None) -> str | None:
+    """Read `.result.root_pane.pane_id`-style pointers out of herdr's JSON envelope."""
+    if not pointer:
+        return None
+    text = payload.strip()
+    if not text.startswith("{"):
+        return None  # jw add prints prose, not JSON; its ids come from locate/surface
+    try:
+        node: Any = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    for part in pointer.lstrip(".").split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return str(node) if isinstance(node, (str, int)) else None
+
+
+def backend_steps(backend: dict[str, Any], phase: str) -> list[tuple[str, list[str]]]:
+    """The ordered (kind, argv) list a backend declares for create or remove."""
+    kinds = ("remove",) if phase == "remove" else ("create", "locate", "surface")
+    steps: list[tuple[str, list[str]]] = []
+    for kind in kinds:
+        for argv in backend.get(kind) or []:
+            steps.append((kind, argv))
+    return steps
+
+
+def apply_flags(argv: list[str], backend: dict[str, Any], args: argparse.Namespace,
+                values: dict[str, str]) -> list[str]:
+    """Append the backend's declared mapping for each optional flag the caller set."""
+    flags: dict[str, list[str]] = backend.get("flags") or {}
+    for name, template in flags.items():
+        provided = {
+            "branch": args.branch is not None,
+            "base": args.base is not None,
+            "colocate": args.colocate,
+            "path": args.user_path is not None,
+            "trust_repository": args.trust_repository,
+        }.get(name, False)
+        if provided:
+            argv = argv + expand(template, values)
+    return argv
+
+
+def detect_backend(backends: list[dict[str, Any]], args: argparse.Namespace,
+                   cwd: Path, marker: tuple[str, Path] | None = None) -> dict[str, Any]:
+    requested = args.backend
+    candidates = [b for b in backends if requested in ("auto", b["id"])]
+    if not candidates:
+        fail(f"--backend {requested} is not one of: {', '.join(b['id'] for b in backends)}", 2)
+    if requested != "auto" and not any(b["id"] == requested for b in backends):
+        fail(f"--backend {requested} is not one of: {', '.join(b['id'] for b in backends)}", 2)
+
+    missing: list[str] = []
+    for backend in candidates:
+        absent = [tool for tool in backend["requires"] if shutil.which(tool) is None]
+        if absent:
+            missing.append(f"{backend['id']} needs {', '.join(absent)}")
+            continue
+        probe = run_argv(backend["detect"], cwd)
+        if probe.returncode == 0 and probe.stdout.strip() not in ("false", "0"):
+            return backend
+    detail = f" (missing: {'; '.join(missing)})" if missing else ""
+    if marker is not None and marker[0] == "jj":
+        fail(
+            f"refusing: {marker[1] / '.jj'} marks a jj workspace but no jj backend could run{detail}. "
+            f"Creating a git worktree here would succeed and be invisible to jj "
+            f"(jj workspace list stays unchanged, jj st fails in the new tree) — install "
+            f"jj and jw, or use a backend this checkout is not."
+        )
+    fail(f"no supported VCS in {cwd}{detail}")
+
+
+def refuse_marker_mismatch(chosen: dict[str, Any], marker: tuple[str, Path] | None,
+                           args: argparse.Namespace) -> None:
+    """The silent-failure guard: never create one kind of workspace in the other's checkout."""
+    if marker is None:
+        return
+    owner, root = marker
+    if owner == chosen["id"]:
+        return
+    if owner == "jj":
+        fail(
+            f"refusing: {root / '.jj'} marks a jj workspace but the {chosen['id']} backend was "
+            f"chosen. A git worktree created here is invisible to jj (jj workspace list "
+            f"stays unchanged and jj st fails in the new tree). Install jj/jw, or pass "
+            f"--backend jj."
+        )
+    fail(
+        f"refusing: {root / '.git'} marks a git checkout but the {chosen['id']} backend was "
+        f"chosen. Creating a jj workspace here would turn a plain git repo into a jj one "
+        f"(FT-33: jj stays project-restricted)."
+    )
+
+
+def render_plan(backend: dict[str, Any], data: dict[str, Any], args: argparse.Namespace,
+                values: dict[str, str], phase: str) -> dict[str, Any]:
+    keep = {"pane_id", "path"}  # unknown until the create/locate steps run
+    steps: list[dict[str, Any]] = []
+    for kind, template in backend_steps(backend, phase):
+        argv = expand(template, values, keep=keep)
+        if kind == "create":
+            argv = apply_flags(argv, backend, args, values)
+        if kind == "remove":
+            argv = apply_flags(argv, backend, args, values)
+        steps.append({"kind": kind, "argv": argv})
+    if phase == "create":
+        steps.append({"kind": "spawn", "argv": expand(data["spawn"], values, keep=keep)})
+    return {
+        "backend": backend["id"],
+        "phase": phase,
+        "cwd": values["cwd"],
+        "marker": backend.get("marker"),
+        "lane": {
+            "name": args.name,
+            "label": values["label"],
+            "branch": values.get("branch"),
+            "mode": values["mode"],
+            "profile": values["profile"],
+        },
+        "steps": steps,
+        "why": backend.get("why"),
+        "evidence": backend.get("evidence"),
+    }
+
+
+def execute(plan: dict[str, Any], backend: dict[str, Any], args: argparse.Namespace,
+            values: dict[str, str]) -> int:
+    cwd = Path(values["cwd"])
+    found: dict[str, str] = {}
+    for step in plan["steps"]:
+        argv = expand(step["argv"], {**values, **found})
+        print(f"worktree-lane: {step['kind']}: {' '.join(argv)}", file=sys.stderr)
+        result = run_argv(argv, cwd)
+        if result.returncode != 0:
+            print(result.stdout or "", end="", file=sys.stderr)
+            print(result.stderr or "", end="", file=sys.stderr)
+            fail(f"{step['kind']} step failed with status {result.returncode}: {' '.join(argv)}")
+        if step["kind"] == "locate":
+            path = (result.stdout or "").strip().splitlines()
+            if not path:
+                fail("locate step printed no workspace path; the create step may not have run")
+            found["path"] = path[-1]
+            continue
+        pointers = backend.get("response") or {}
+        for key, pointer in pointers.items():
+            value = response_value(result.stdout or "", pointer)
+            if value:
+                found[key] = value
+    summary = {
+        "backend": plan["backend"],
+        "phase": plan["phase"],
+        "lane": plan["lane"],
+        **found,
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def build_values(args: argparse.Namespace) -> dict[str, str]:
+    cwd = Path(args.cwd).resolve() if args.cwd else Path.cwd().resolve()
+    label = args.label or args.name or ""
+    values = {
+        "cwd": str(cwd),
+        "name": args.name or "",
+        "label": label,
+        "mode": args.role,
+        "profile": args.profile or args.role,
+        "parent_workspace": args.parent_workspace or os.environ.get("HERDR_WORKSPACE_ID", ""),
+        "workspace_id": args.workspace_id or "",
+        "user_path": args.user_path or "",
+        "base": args.base or "",
+        "branch": args.branch or args.name or "",
+    }
+    return values
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="worktree-lane",
+        description="One worker-creation flow: detect git vs jj, create the right workspace, "
+                    "spawn the lane identically.",
+    )
+    parser.add_argument("--name", help="lane identity: jj workspace name, git branch default, label default")
+    parser.add_argument("--label", help="herdr label for the container (default: --name)")
+    parser.add_argument("--branch", help="git branch, or jj bookmark (-b) when the jj backend is used")
+    parser.add_argument("--base", help="git --base ref, or jj --at revset")
+    parser.add_argument("--role", default="worker", choices=("worker", "leader"))
+    parser.add_argument("--profile", help="PI_PROFILE (default: the role)")
+    parser.add_argument("--parent-workspace", help="herdr parent workspace id (default: $HERDR_WORKSPACE_ID)")
+    parser.add_argument("--cwd", help="where detection and creation run (default: $PWD)")
+    parser.add_argument("--backend", default="auto", choices=("auto", "git", "jj"))
+    parser.add_argument("--colocate", action="store_true", help="jj: create a colocated workspace")
+    parser.add_argument("--path", dest="user_path", help="git: explicit checkout path")
+    parser.add_argument("--trust-repository", action="store_true", help="git: pass --trust-repository")
+    parser.add_argument("--remove", action="store_true", help="remove the lane's workspace instead of creating")
+    parser.add_argument("--workspace-id", help="herdr workspace id to remove (with --remove)")
+    parser.add_argument("--plan", action="store_true", help="print the resolved plan as JSON; change nothing")
+    parser.add_argument("--json", action="store_true", help="(plan output is always JSON)")
+    parser.add_argument("--data", help=f"backend table (default: {DEFAULT_DATA})")
+    args = parser.parse_args(argv)
+
+    if args.remove:
+        if not args.workspace_id:
+            parser.error("--remove needs --workspace-id")
+        if not args.name and args.backend == "auto":
+            parser.error("--remove needs --name (or an explicit --backend) to resolve the workspace")
+    elif not args.name:
+        parser.error("--name is required")
+    return args
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    data = load_data(Path(args.data) if args.data else DEFAULT_DATA)
+    backends: list[dict[str, Any]] = data["backends"]
+    values = build_values(args)
+    cwd = Path(values["cwd"])
+
+    marker = find_marker(cwd, backends)
+    backend = detect_backend(backends, args, cwd, marker)
+    refuse_marker_mismatch(backend, marker, args)
+
+    if backend["id"] == "git" and not args.remove and not values["parent_workspace"]:
+        fail("the git backend needs --parent-workspace or $HERDR_WORKSPACE_ID "
+             "(herdr worktree create --workspace is required)", 2)
+
+    phase = "remove" if args.remove else "create"
+    plan = render_plan(backend, data, args, values, phase)
+
+    if args.plan:
+        print(json.dumps(plan, indent=2))
+        return 0
+    return execute(plan, backend, args, values)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

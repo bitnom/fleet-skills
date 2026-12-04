@@ -60,3 +60,33 @@ append an entry after landing a change. A few lines per entry, not an essay.
   unchanged at 20/22 with the two known pre-existing failures.
 - **If reverted:** the skill again documents only the blocking wait, and a leader has to infer the
   wrapper — the exact inference that failed.
+
+## 2026-12-03 — herdr skill: one worker-creation flow for git worktrees and jj workspaces (swarm-1lq)
+
+- **Problem:** two creation procedures, kept in agreement by hand. The herdr skill carried only
+  `herdr worktree create`; the jj half lived in `docs/fleet-model/jj-workspace-rules.md`, which no
+  other file referenced (measured: no referrer outside itself). Choosing wrong is silent: a
+  `git worktree add` inside a colocated jj repo exits 0, `git worktree list` shows the tree, and
+  `jj workspace list` never learns of it (`jj st` there: "There is no jj repo in \".\""). A leader
+  who read only the skill did exactly that whenever a project turned out to be jj-backed.
+- **Change:** one entry point, `worktree-lane` beside this skill, with every backend difference in
+  `worktree-backends.json`: marker, detect probe, create/locate/surface/remove argv, flag mappings
+  (`--branch` → git `--branch` / jj `-b`; `--base` → git `--base` / jj `--at`) and response
+  pointers. The spawn argv is declared once at the top level and both plans render it
+  byte-identically. Detection is marker-first with jj ordered ahead of git (colocated repos match
+  both probes), and disagrees-with-the-marker is a refusal, not a fallback. The skill gained a
+  subsection naming the command; the jj rules doc gained a pointer to where the two meet. Nothing
+  was removed: the explicit `herdr worktree create` recipe and `jw` semantics remain written out.
+- **Why this approach:** the creators cannot be merged — herdr's Rust worktree path is git-only
+  (0 jj mentions; `git worktree add` at `src/apps/herdr/src/worktree.rs:239`) and jj-waltz owns
+  `jw add`/`jw remove` because two creators race. Adding `--vcs jj` to herdr core would put a
+  second creator beside the plugin's, which `jj-workspace-rules.md` forbids; a second bash copy of
+  each procedure is the drift being fixed. Rejected: a per-repo config switch (markers are already
+  authoritative), and making jj the default for any repo with jj installed (FT-33).
+- **Tested:** `test/verify-worktree-backends.sh` (new, wired into `test/run.sh gates`) — hermetic
+  shims for herdr/jw/jj, real git fixtures: git plan vs jj plan, identical spawn argv, refusal for
+  `.jj` with jj unreachable, refusal for `--backend git` inside `.jj`, per-backend removal, and the
+  executed create→locate→surface→spawn order. It fails before this change (no entry point) and
+  passes after. Existing `test/verify-worktree-lane-instruction.sh` still passes.
+- **If reverted:** the jj path again has no discoverable entry point from the skill, and a leader
+  in a jj project again creates a git worktree that jj cannot see, with nothing reported.

@@ -170,6 +170,34 @@ launcher with its role and profile explicit:
 herdr pane run <returned-pane-id> "env PI_MODE=<leader|worker> PI_PROFILE=<same-role> PI_MODE_CONFIRM_PROJECT=1 pil"
 ```
 
+### One entry point for both backends — `worktree-lane`
+
+A git worktree and a jj workspace are two different objects with two different
+creators, but they are one flow. Drive both with the one command:
+
+```bash
+~/.agents/skills/herdr/worktree-lane --name <unique-lane-name> [--branch <branch>] [--base <ref>] --role worker
+```
+
+It reads the checkout's own markers, taking jj first so a colocated repo is never
+mistaken for plain git, refuses when the marker names a backend it would not use
+(a git worktree in a jj checkout succeeds and is invisible to `jj workspace list`),
+creates through that backend's own creator, and then runs the same spawn for both:
+`herdr pane run <pane> "env PI_MODE=… PI_PROFILE=… PI_MODE_CONFIRM_PROJECT=1 pil"`.
+`--plan` prints the resolved plan as JSON and changes nothing — use it when you
+want to see what would run before it runs.
+
+What differs between the backends is **data**, in `worktree-backends.json` beside
+the script: the marker, the detect probe, the create/locate/surface/remove argv,
+the flag mappings and the response pointers. Adding a backend means adding a table
+entry, not a branch in the script. The divergences with their evidence are in
+`docs/fleet-model/worktree-backends.md`; the jj ownership split (jj-waltz creates
+and removes, OliverGilan opens existing and inspects) is in
+`docs/fleet-model/jj-workspace-rules.md`.
+
+The explicit git recipe above remains the command the flow runs, and stays written
+out because a leader debugging a create needs to read the exact command.
+
 ### EXCEPTION — `herdr tab create` only where a worktree cannot be used
 
 `herdr tab create` is the exception, for a worker that must run somewhere Git

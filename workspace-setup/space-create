@@ -1,0 +1,1718 @@
+#!/usr/bin/env python3
+"""space-create — create a fleet space deterministically, and repair a half-created one.
+
+WHY THIS EXISTS
+---------------
+Creating a fleet space was 167 lines of prose (`workspace-setup/SKILL.md`) that an agent executed
+by hand. The steps that fail when they are reordered all fail SILENTLY, and each one produces a
+lane that looks healthy:
+
+  1. The lane name is taken from the herdr TAB LABEL at spawn (`pil`), so a tab renamed after the
+     launch leaves an UNNAMED lane: it runs, its footer looks right, and every DM to the expected
+     name goes nowhere.
+  2. Scaffold files written after the launch leave a lane with no contract. Again silent.
+  3. `herdr workspace create --cwd <path>` does NOT create <path> and does NOT error: the pane
+     falls back to $HOME. Measured 2026-12-05 — `--cwd /tmp/sc-nonexistent-154198` produced a
+     workspace whose root pane reported `cwd: /home/bitnom`, with the directory still absent. So a
+     space can come into existence pointing at the operator's home directory and everything
+     downstream (scaffold, git init, the leader's cwd) lands in the wrong tree.
+  4. `bd init` run from the wrong cwd writes nothing and leaves an untracked `.beads/`.
+
+A procedure whose failure mode is "it looks like it worked" should be a program. So this is the
+program: each step checks its own precondition at runtime and refuses to proceed on a live read,
+rather than relying on the operator (or the reader) to keep the order.
+
+WHAT IT DOES NOT DO — AND WHY THAT IS THE DELIVERABLE
+-----------------------------------------------------
+Judgement is stubbed, never invented. This CLI does not write a space's AGENTS.md content, does
+not tailor a mode `systemPrompt`, and does not choose a workspace template. It writes a clearly
+marked TODO block naming what must be filled and where, and exits 3 ("stubs remain"). Naming the
+stub is the deliverable; guessing its content is a defect.
+
+It also cannot install a template's skills. `~/.overlord/workspace-templates/*.md` are markdown
+LISTS of skills/assets/caveats per workspace type, and installing what they list is a separate
+agent-executed step. Claiming to have installed them would be a false success — worse than the
+manual step it replaces — so the template layer is surfaced as its own kind of stub.
+
+EXIT CODES
+    0   every step complete and no stub markers left (rare: only after an agent has filled them)
+    1   refused, or a step failed; the message names the step and the live value it read
+    2   usage error
+    3   all steps ran and stubs remain — the NORMAL result of a create
+
+USAGE
+    space-create create  <name> --dir <path> [--template T] [options]
+    space-create repair  <name> --dir <path>            (alias of create: create is idempotent)
+    space-create check   <name> --dir <path>            (stub scan only)
+    space-create status  <name> --dir <path>            (state + live reads)
+    space-create destroy <name> --dir <path> [--purge-dir] [--unregister]
+    space-create help
+
+Install by SYMLINK (`ln -sf <yellowstone>/src/skills/fleet-skills/workspace-setup/space-create \\
+~/.local/bin/space-create`) so the checkout is still resolvable through realpath. A copy needs
+`--repo-root <yellowstone>`; without it the mirror and gate steps report that they were skipped
+and say why, rather than pretending.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_STUBS = 3
+
+# The literal an agent removes when it fills a stub. One token, greppable from a shell.
+STUB = "TODO(space-create)"
+
+# Byte-identical in every space on this machine (verified against all six live launch.env files
+# on 2026-12-05). `PI_MODE_CONFIRM_PROJECT=1` is part of the line, not an option: without it the
+# project half is dropped and the lane falls back to the native prompt, losing its role contract.
+LAUNCH_LINE = "PI_MODE=leader PI_PROFILE=leader PI_MODE_CONFIRM_PROJECT=1"
+
+SCAFFOLD_FILES = (
+    "AGENTS.md",
+    ".pi/launch.env",
+    ".pi/pi-persist.json",
+    ".pi/modes/leader.json",
+    ".pi/modes/worker.json",
+)
+
+# The six keys a space role delta may carry. `replace_base`/`replace_final` are never written:
+# they shadow the fleet contract instead of appending to it.
+MODE_KEYS = ("schemaVersion", "key", "label", "description", "promptStrategy", "systemPrompt")
+
+# herdr refuses an agent name that does not match this, and the lane name is the slugified tab
+# label, so the space name has to leave room for the "-leader" suffix.
+NAME_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
+AGENT_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+BARE_NUMBER_RE = re.compile(r"^[0-9]+$")
+LEADER_SUFFIX = "-leader"
+
+SHELLS = {"bash", "zsh", "sh", "dash", "fish", "ksh", "nu", "elvish", "tcsh", "csh"}
+
+
+# --------------------------------------------------------------------------------------------
+# errors and small helpers
+# --------------------------------------------------------------------------------------------
+
+
+class StepError(RuntimeError):
+    """A step refused or failed. The message is the operator-facing explanation."""
+
+    def __init__(self, step, message):
+        self.step = step
+        super().__init__("[%s] %s" % (step, message))
+
+
+class OrderViolation(StepError):
+    """A step was attempted before a step it depends on. This is the ordering guard firing."""
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def now_utc():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def write_atomic(path, text):
+    """Write text atomically, PRESERVING THE MODE of a file that already exists.
+
+    `os.replace` swaps the inode, so mode has to be carried over explicitly. Measured 2026-12-05:
+    without this, editing `test/verify-space-scaffold.sh` stripped its 0755 and left
+    `mode 100644` in the diff — a rewrite that quietly un-executables a script somebody runs
+    directly is the same class of defect as the one this tool exists to catch.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = None
+    if path.exists():
+        mode = path.stat().st_mode & 0o7777
+    tmp = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
+    tmp.write_text(text, encoding="utf-8")
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def run(argv, cwd=None, env=None, timeout=180, check=True):
+    """Run a command. Returns CompletedProcess; raises StepError on a non-zero exit when check."""
+    try:
+        proc = subprocess.run(
+            [str(a) for a in argv],
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise StepError(argv[0], "not found on PATH: %s" % exc)
+    except subprocess.TimeoutExpired:
+        raise StepError(argv[0], "timed out after %ss: %s" % (timeout, " ".join(map(str, argv))))
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise StepError(argv[0], "exited %s: %s%s" % (
+            proc.returncode, " ".join(map(str, argv)), ("\n" + detail) if detail else ""))
+    return proc
+
+
+def which(name):
+    return shutil.which(name)
+
+
+def git(dirpath, *args, check=True):
+    return run(["git", "-C", str(dirpath), *args], check=check)
+
+
+def git_facts(dirpath):
+    """(branch, short head, dirty?) read live. A missing repo is reported, never guessed."""
+    inside = git(dirpath, "rev-parse", "--is-inside-work-tree", check=False)
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        return {"repo": False, "branch": None, "head": None, "dirty": None,
+                "porcelain": ""}
+    branch = git(dirpath, "rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip() or None
+    head = git(dirpath, "rev-parse", "--short", "HEAD", check=False).stdout.strip() or None
+    porcelain = git(dirpath, "status", "--porcelain", check=False).stdout
+    return {
+        "repo": True,
+        "branch": branch,
+        "head": head,
+        "dirty": bool(porcelain.strip()),
+        "porcelain": porcelain,
+    }
+
+
+def porcelain_entries(porcelain):
+    return [line for line in porcelain.splitlines() if line.strip()]
+
+
+def foreign_dirty_entries(dirpath):
+    """Porcelain entries that are NOT this scaffolding's own residue.
+
+    The first create on a clean tree must refuse a dirty one: a scaffold landing must never be
+    mistaken for product work. But a RE-RUN must repair, and its own five untracked files are
+    exactly the dirt a repair is for — so they are excluded BY PATH and anything else still
+    refuses. Without this the second run refuses the first run's output, which would make the
+    tool single-use and push the operator to --allow-dirty as a habit.
+    """
+    porcelain = git(dirpath, "status", "--porcelain", "-uall", check=False).stdout
+    foreign = []
+    for line in porcelain_entries(porcelain):
+        path = line[3:].strip()
+        if line[:1] in ("R", "C") and " -> " in path:
+            path = path.split(" -> ")[-1].strip()
+        if path in SCAFFOLD_FILES:
+            continue
+        foreign.append(line)
+    return foreign
+
+
+# --------------------------------------------------------------------------------------------
+# scaffold content — stubs, never content
+# --------------------------------------------------------------------------------------------
+
+
+def agents_md(name, template, space_dir, template_path):
+    """The generated AGENTS.md. Every judgement is a stub; nothing here is space-specific fact."""
+    if template == "none":
+        template_stub = (
+            "%s\n     No workspace template was chosen. Decide whether one applies to this space\n"
+            "     (`~/.overlord/workspace-templates/` holds one file per type of workspace, named\n"
+            "     for the type). If one fits, re-run with --template <type>. Nothing has been\n"
+            "     installed and nothing will be: a template is a LIST, not an installer."
+            % STUB
+        )
+    else:
+        template_stub = (
+            "%s\n     Template `%s` was chosen but NOT installed. Installing what it lists is a\n"
+            "     separate, agent-executed step: read\n       %s\n"
+            "     and install only the sections that match this space's type, with the engine and\n"
+            "     conditional sections that apply — not everything in the file. Record what you\n"
+            "     installed and what you deliberately skipped, with the caveat that made you skip\n"
+            "     it. Do not mark this done by naming the file as installed."
+            % (STUB, template, template_path or "~/.overlord/workspace-templates/%s.md" % template)
+        )
+    return """# {name} space
+
+This directory is the **{name}** fleet space at `{space_dir}`. Read `~/AGENTS.md` first: it is the
+fleet contract, and it applies here in full. This file carries only what is specific to this
+space. It deliberately does not restate the contract — the copy drifts, and a lane follows the
+copy.
+
+<!-- {stub}
+     What this space is. Two or three sentences a lane that has just landed here needs and cannot
+     get from `~/AGENTS.md` or from the directory listing: what the work is, what the product
+     earns its keep by, and where the project's own source of truth lives (link it, do not copy
+     it). Do not describe the fleet.
+-->
+
+## Boundary
+
+<!-- {stub}
+     What a lane may NOT do here: the adjacent space a task belongs to instead, the tree that is
+     not this space's to change, the thing a lane must ask about before doing it. Name the other
+     space explicitly when the work is its.
+-->
+
+## The claim this space will not let a lane round up
+
+<!-- {stub}
+     The one thing this space's lanes must not overstate. `reported` is not `verified`; a status
+     field is not health; a receipt is not a launch; a passing gate is not coverage. Write this
+     space's own version of it, in the terms a lane here will actually be tempted by.
+-->
+
+## Template
+
+<!-- {template_block}
+-->
+
+## Scaffold
+
+Generated by `space-create` from the fleet `workspace-setup` skill. The scaffold is exactly the
+five files the mirror gate collects — `AGENTS.md`, `.pi/launch.env`, `.pi/pi-persist.json`,
+`.pi/modes/leader.json`, `.pi/modes/worker.json` — mirrored under `home/{rel}/` in the yellowstone
+checkout. Everything else in this directory is state: not mirrored, not this skill's business.
+""".format(name=name, space_dir=space_dir, rel=rel_to_home(space_dir) or "<rel-to-HOME>",
+           stub=STUB, template_block=template_stub)
+
+
+def mode_json(name, role, space_dir):
+    """A valid six-key space delta whose only content is a stub. Never a tailored prompt."""
+    if role == "leader":
+        stub = (
+            "%s — the %s leader's own duties, in this space only. What does this leader decide, "
+            "what does it delegate, and what must it never do here? It composes onto the fleet "
+            "`leader` contract, so restating a fleet rule is a defect. Keep the six keys: "
+            "schemaVersion, key, label, description, promptStrategy, systemPrompt."
+            % (STUB, name)
+        )
+    else:
+        stub = (
+            "%s — the %s worker's own duties, in this space only. What is different for a worker "
+            "here than the fleet `worker` contract already says? Never `replace_base` or "
+            "`replace_final`: they shadow the contract instead of appending to it. Keep the six "
+            "keys: schemaVersion, key, label, description, promptStrategy, systemPrompt."
+            % (STUB, name)
+        )
+    doc = {
+        "schemaVersion": 2,
+        "key": role,
+        "label": "%s space %s delta" % (name, role),
+        "description": (
+            "%s-only instructions for the %s lane in %s. Composed onto the fleet contract; never "
+            "seen by the other role." % (role.capitalize(), role, space_dir)
+        ),
+        "promptStrategy": "append",
+        "systemPrompt": stub,
+    }
+    assert tuple(doc) == MODE_KEYS, "mode file keys drifted from the six-key rule"
+    return json.dumps(doc, indent=2) + "\n"
+
+
+def scaffold_content(name, space_dir, template="none"):
+    template_path = None
+    if template not in (None, "none"):
+        template_path = str(Path("~/.overlord/workspace-templates/%s.md" % template).expanduser())
+    return {
+        "AGENTS.md": agents_md(name, template, space_dir, template_path),
+        ".pi/launch.env": LAUNCH_LINE + "\n",
+        ".pi/pi-persist.json": "{}\n",
+        ".pi/modes/leader.json": mode_json(name, "leader", space_dir),
+        ".pi/modes/worker.json": mode_json(name, "worker", space_dir),
+    }
+
+
+def stub_hits(path):
+    """Every `TODO(space-create)` line in a file, as (lineno, text)."""
+    hits = []
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return hits
+    for i, line in enumerate(text.splitlines(), 1):
+        if STUB in line:
+            hits.append((i, line.strip()))
+    return hits
+
+
+def scan_stubs(space_dir):
+    found = []
+    for rel in SCAFFOLD_FILES:
+        p = Path(space_dir) / rel
+        for lineno, text in stub_hits(p):
+            found.append({"file": rel, "line": lineno, "text": text})
+    return found
+
+
+# --------------------------------------------------------------------------------------------
+# herdr client — reads live values, refuses to infer
+# --------------------------------------------------------------------------------------------
+
+
+class HerdrError(RuntimeError):
+    pass
+
+
+class Herdr:
+    def __init__(self, binary="herdr"):
+        self.binary = binary
+
+    # -- plumbing ---------------------------------------------------------------------------
+    def call(self, *args):
+        proc = run([self.binary, *args], check=False)
+        out = (proc.stdout or "").strip()
+        if proc.returncode != 0:
+            raise HerdrError("herdr %s exited %s: %s" % (
+                " ".join(args), proc.returncode, (proc.stderr or out or "").strip()))
+        if not out:
+            return {}
+        try:
+            doc = json.loads(out)
+        except json.JSONDecodeError:
+            raise HerdrError("herdr %s returned non-JSON: %r" % (" ".join(args), out[:200]))
+        if isinstance(doc, dict) and "error" in doc:
+            err = doc["error"] or {}
+            raise HerdrError("herdr %s: %s: %s" % (
+                " ".join(args), err.get("code"), err.get("message")))
+        return doc.get("result", doc) if isinstance(doc, dict) else doc
+
+    # -- workspaces -------------------------------------------------------------------------
+    def workspace_list(self):
+        return self.call("workspace", "list").get("workspaces", [])
+
+    def workspace_get(self, ws):
+        return self.call("workspace", "get", ws).get("workspace", {})
+
+    def find_workspace(self, label):
+        for ws in self.workspace_list():
+            if ws.get("label") == label:
+                return ws
+        return None
+
+    def workspace_create(self, label, cwd):
+        return self.call("workspace", "create", "--label", label, "--cwd", str(cwd), "--no-focus")
+
+    def workspace_close(self, ws):
+        return self.call("workspace", "close", ws)
+
+    # -- tabs -------------------------------------------------------------------------------
+    def tab_get(self, tab):
+        return self.call("tab", "get", tab).get("tab", {})
+
+    def tab_list(self, ws=None):
+        args = ["tab", "list"] + (["--workspace", ws] if ws else [])
+        return self.call(*args).get("tabs", [])
+
+    def find_tab(self, ws, label):
+        for tab in self.tab_list(ws):
+            if tab.get("label") == label:
+                return tab
+        return None
+
+    def tab_rename(self, tab, label):
+        return self.call("tab", "rename", str(tab), label)
+
+    # -- panes ------------------------------------------------------------------------------
+    def pane_text(self, pane, lines=140):
+        proc = run([self.binary, "pane", "read", str(pane), "--source", "recent",
+                    "--lines", str(lines), "--format", "text"], check=False)
+        if proc.returncode != 0:
+            raise HerdrError("herdr pane read %s exited %s: %s" % (
+                pane, proc.returncode, (proc.stderr or "").strip()))
+        return proc.stdout or ""
+
+    def pane_run(self, pane, command):
+        return self.call("pane", "run", str(pane), command)
+
+    def pane_process_info(self, pane):
+        return self.call("pane", "process-info", "--pane", str(pane)).get("process_info", {})
+
+    # -- agents -----------------------------------------------------------------------------
+    def agent_list(self):
+        return self.call("agent", "list").get("agents", [])
+
+    def agent_get(self, target):
+        """Look an agent up BY NAME (or pane id). None when herdr does not know it."""
+        try:
+            doc = self.call("agent", "get", str(target))
+        except HerdrError:
+            return None
+        return doc.get("agent", doc) if isinstance(doc, dict) else None
+
+    # -- worktrees --------------------------------------------------------------------------
+    def worktree_list(self):
+        return self.call("worktree", "list").get("worktrees", [])
+
+    def worktree_remove(self, ws, force=False):
+        args = ["worktree", "remove", "--workspace", str(ws)]
+        if force:
+            args.append("--force")
+        return self.call(*args)
+
+
+class NullHerdr:
+    """`--no-herdr`: every herdr read is a named absence, never an assumed success."""
+
+    def __init__(self, reason):
+        self.reason = reason
+
+    def _absent(self, *a, **k):
+        raise HerdrError("herdr steps were skipped: %s" % self.reason)
+
+    workspace_list = workspace_get = find_workspace = workspace_create = workspace_close = _absent
+    tab_get = tab_list = find_tab = tab_rename = _absent
+    pane_text = pane_run = pane_process_info = _absent
+    agent_list = agent_get = _absent
+    worktree_list = worktree_remove = _absent
+
+
+def pane_cwd(herdr, pane_id, workspace_pane=None):
+    """The pane's cwd as its PROCESS reports it — not as the workspace record was asked to set it.
+
+    `herdr workspace create --cwd <absent path>` silently falls back to $HOME (measured
+    2026-12-05), so the record echoing the argument we passed proves nothing. The foreground
+    process's own cwd, or /proc/<shell_pid>/cwd, is the measurement.
+    """
+    readings = {}
+    try:
+        info = herdr.pane_process_info(pane_id)
+        procs = info.get("foreground_processes") or []
+        if procs:
+            readings["foreground_process"] = procs[0].get("cwd")
+            readings["foreground_name"] = procs[0].get("name")
+            readings["foreground_pid"] = procs[0].get("pid")
+        shell_pid = info.get("shell_pid")
+        if shell_pid:
+            try:
+                readings["proc_cwd"] = os.readlink("/proc/%s/cwd" % shell_pid)
+            except OSError as exc:
+                readings["proc_cwd_error"] = str(exc)
+    except HerdrError as exc:
+        readings["process_info_error"] = str(exc)
+    if workspace_pane and workspace_pane.get("cwd"):
+        readings["workspace_record"] = workspace_pane.get("cwd")
+
+    for key in ("foreground_process", "proc_cwd"):
+        value = readings.get(key)
+        if value:
+            readings["cwd"] = os.path.realpath(value)
+            readings["source"] = key
+            return readings
+    readings["cwd"] = None
+    readings["source"] = None
+    return readings
+
+
+def footer_line(text, role, profile):
+    """Find the pi footer in pane content. Returns the line, or None.
+
+    A launch receipt is not the check and neither is herdr's `done`/`working`: a turn ended, it
+    did not prove a launch. The footer is the artefact, and it sits at the bottom of the TUI.
+    """
+    lines = text.splitlines()
+    window = lines[-14:]
+    mode_re = re.compile(r"mode:%s\b" % re.escape(role))
+    prof_re = re.compile(r"profile:\s*%s\b" % re.escape(profile))
+    for line in reversed(window):
+        if mode_re.search(line) and prof_re.search(line):
+            return line.strip()
+    if any(mode_re.search(line) for line in window) and any(prof_re.search(line) for line in window):
+        # The footer wrapped across terminal rows; still both on screen, still the footer region.
+        parts = [line.strip() for line in window if mode_re.search(line) or prof_re.search(line)]
+        return " ".join(parts)
+    return None
+
+
+def poll(fn, timeout, interval, describe):
+    """Call fn() until it returns something truthy. Never a bare sleep loop, never unbounded."""
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while True:
+        try:
+            value = fn()
+            if value:
+                return value
+        except (HerdrError, StepError) as exc:
+            last_error = exc
+        if time.monotonic() >= deadline:
+            raise StepError("poll", "timed out after %ss waiting for %s%s" % (
+                timeout, describe, ("; last error: %s" % last_error) if last_error else ""))
+        time.sleep(interval)
+
+
+# --------------------------------------------------------------------------------------------
+# the scaffold gate: BOTH lists, or neither
+# --------------------------------------------------------------------------------------------
+
+BASH_LIST_RE = re.compile(r"^SPACES=\(\n(.*?)^\)\n", re.S | re.M)
+PY_LIST_RE = re.compile(r"^SPACES = \[\n(.*?)^\]\n", re.S | re.M)
+
+
+def parse_gate_lists(text):
+    """(bash_entries, py_entries) as ordered [(name, rel)]. Raises if either block is missing.
+
+    The gate carries the space list TWICE — a bash array for the file comparison and a python
+    list for the mode-file / skill-pointer check — and updating one and not the other is the
+    documented way this step half-works: the bash-only update leaves the new space's mode files
+    never skill-checked, and the python-only update means no file comparison at all. Both are
+    silent. So this parser is the enforcement: it never edits without re-reading both.
+    """
+    bash = BASH_LIST_RE.search(text)
+    py = PY_LIST_RE.search(text)
+    if not bash or not py:
+        raise StepError("register", "cannot locate both space lists in the gate script "
+                                    "(bash SPACES=( at line 28, python SPACES = [ ... ]) — "
+                                    "refusing to edit a file whose shape I could not parse")
+    bash_entries = []
+    for line in bash.group(1).splitlines():
+        m = re.match(r'^\s*"([^"]+)"\s*$', line)
+        if m and ":" in m.group(1):
+            name, rel = m.group(1).split(":", 1)
+            bash_entries.append((name.strip(), rel.strip()))
+    py_entries = []
+    for line in py.group(1).splitlines():
+        m = re.match(r'^\s*\("([^"]+)",\s*"([^"]+)"\),?\s*$', line)
+        if m:
+            py_entries.append((m.group(1).strip(), m.group(2).strip()))
+    return bash_entries, py_entries
+
+
+def insert_sorted(entries, entry):
+    """Insert keeping every existing entry in its place.
+
+    Not `sorted(entries)`: the gate's list is hand-ordered, so a sort would rewrite unrelated
+    lines and register -> unregister would leave the file dirty. Inserting in name order keeps the
+    round trip byte-identical, which is the property a teardown depends on.
+    """
+    out = list(entries)
+    for index, (existing, _) in enumerate(out):
+        if existing > entry[0]:
+            out.insert(index, entry)
+            return out
+    out.append(entry)
+    return out
+
+
+def render_bash_list(entries):
+    body = "".join('  "%s:%s"\n' % (n, r) for n, r in entries)
+    return "SPACES=(\n%s)\n" % body
+
+
+def render_py_list(entries):
+    body = "".join('    ("%s", "%s"),\n' % (n, r) for n, r in entries)
+    return "SPACES = [\n%s]\n" % body
+
+
+def register_in_gate(gate_path, name, rel, dry_run=False):
+    """Add one space to BOTH lists, repairing a half-updated gate. Returns a report dict.
+
+    Repair is deliberate: if the two lists already disagree, that IS the documented half-failure,
+    and the union is the only reading that loses nothing. The result is re-parsed and compared
+    before the file is written, and the write is all-or-nothing.
+    """
+    gate_path = Path(gate_path)
+    original = gate_path.read_text(encoding="utf-8")
+    bash_entries, py_entries = parse_gate_lists(original)
+    half_updated = sorted(set(bash_entries) ^ set(py_entries))
+    merged = list(bash_entries)
+    for entry in py_entries:
+        if entry not in merged:
+            merged.append(entry)
+    already = (name, rel) in merged
+    if not already:
+        merged = insert_sorted(merged, (name, rel))
+
+    new_text = BASH_LIST_RE.sub(lambda m: render_bash_list(merged), original, count=1)
+    new_text = PY_LIST_RE.sub(lambda m: render_py_list(merged), new_text, count=1)
+
+    # the enforcement: re-parse what we are about to write. Both lists, same content, ours in it.
+    bash_after, py_after = parse_gate_lists(new_text)
+    if bash_after != py_after:
+        raise StepError("register", "refusing to write: the two lists would still disagree "
+                                    "(bash %r vs python %r)" % (bash_after, py_after))
+    if (name, rel) not in bash_after:
+        raise StepError("register", "refusing to write: %s is not in the rewritten lists" % name)
+
+    changed = new_text != original
+    if changed and not dry_run:
+        write_atomic(gate_path, new_text)
+        reread = gate_path.read_text(encoding="utf-8")
+        bash_final, py_final = parse_gate_lists(reread)
+        if bash_final != bash_after or py_final != py_after:
+            write_atomic(gate_path, original)
+            raise StepError("register", "the write did not survive a re-read; restored the "
+                                        "original file")
+    return {
+        "gate": str(gate_path),
+        "already_present": already,
+        "half_updated_repaired": [
+            {"name": n, "rel": r,
+             "present_in": "bash" if (n, r) in bash_entries else "python"}
+            for n, r in half_updated
+        ],
+        "changed": changed,
+        "entries": [{"name": n, "rel": r} for n, r in bash_after],
+    }
+
+
+def unregister_from_gate(gate_path, name, dry_run=False):
+    gate_path = Path(gate_path)
+    original = gate_path.read_text(encoding="utf-8")
+    bash_entries, py_entries = parse_gate_lists(original)
+    merged = [e for e in bash_entries if e[0] != name]
+    for entry in py_entries:
+        if entry[0] != name and entry not in merged:
+            merged.append(entry)
+    new_text = BASH_LIST_RE.sub(lambda m: render_bash_list(merged), original, count=1)
+    new_text = PY_LIST_RE.sub(lambda m: render_py_list(merged), new_text, count=1)
+    bash_after, py_after = parse_gate_lists(new_text)
+    if bash_after != py_after or any(n == name for n, _ in bash_after):
+        raise StepError("unregister", "refusing to write an inconsistent gate script")
+    if new_text != original and not dry_run:
+        write_atomic(gate_path, new_text)
+    return {"changed": new_text != original, "entries": len(bash_after)}
+
+
+# --------------------------------------------------------------------------------------------
+# repo-root discovery (for the mirror + gate steps)
+# --------------------------------------------------------------------------------------------
+
+
+def home_base():
+    """The HOME the mirror path is measured against ($SPACE_CREATE_HOME overrides it).
+
+    Overridable because the mirror and the gate's live side must be measured against the SAME
+    base: the gate maps a space as `home/<path-relative-to-$HOME>` and reads live files under
+    `$SPACE_SCAFFOLD_HOME` (default $HOME). Deriving both from one function is what keeps those
+    two from silently disagreeing — and it is the seam a hermetic test needs to exercise
+    registration at all.
+    """
+    return Path(os.path.expanduser(os.environ.get("SPACE_CREATE_HOME") or "~"))
+
+
+def rel_to_home(path):
+    try:
+        rel = os.path.relpath(os.path.realpath(str(path)),
+                              os.path.realpath(str(home_base())))
+    except ValueError:
+        return None
+    if rel.startswith(".."):
+        return None
+    return rel
+
+
+def looks_like_yellowstone(path):
+    path = Path(path)
+    return (path / "test" / "verify-space-scaffold.sh").is_file() and (
+        path / "src" / "skills" / "fleet-skills").is_dir()
+
+
+def find_repo_root(explicit=None):
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    if os.environ.get("SPACE_CREATE_ROOT"):
+        candidates.append(Path(os.environ["SPACE_CREATE_ROOT"]))
+    here = Path(os.path.realpath(__file__)).parent
+    candidates.extend([here, *here.parents])
+    cwd = Path.cwd()
+    candidates.extend([cwd, *cwd.parents])
+    for candidate in candidates:
+        if looks_like_yellowstone(candidate):
+            return Path(os.path.realpath(str(candidate)))
+    return None
+
+
+# --------------------------------------------------------------------------------------------
+# state — outside the space, so a fresh clone cannot inherit a lie
+# --------------------------------------------------------------------------------------------
+
+
+def state_path(state_dir, name):
+    return Path(state_dir) / ("%s.json" % name)
+
+
+def load_state(state_dir, name):
+    p = state_path(state_dir, name)
+    if not p.is_file():
+        return {"schemaVersion": 1, "space": name, "steps": {}}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise StepError("state", "cannot read %s: %s" % (p, exc))
+
+
+def save_state(state_dir, state):
+    state["updated_at"] = now_utc()
+    write_atomic(state_path(state_dir, state["space"]), json.dumps(state, indent=2) + "\n")
+
+
+# --------------------------------------------------------------------------------------------
+# the pipeline
+# --------------------------------------------------------------------------------------------
+
+
+class Space:
+    def __init__(self, name, directory, template, herdr, options, out, herdr_skipped=None):
+        self.name = name
+        self.dir = Path(os.path.abspath(str(directory)))
+        self.template = template
+        self.herdr = herdr
+        self.herdr_skipped = herdr_skipped
+        self.opt = options
+        self.out = out
+        self.state_dir = Path(os.path.expanduser(options.state_dir))
+        self.state = load_state(self.state_dir, name)
+        # A re-run without --template must REUSE the recorded choice, not silently downgrade it to
+        # "none" and regenerate AGENTS.md around a different template. Omitting the flag means
+        # "what this space already decided"; passing --template none means "no template, really".
+        if template is None:
+            template = self.state.get("template") or "none"
+        self.template = template
+        self.state.update({"space": name, "dir": str(self.dir), "template": self.template})
+        self.state.setdefault("steps", {})
+        self.done = [s for s, v in self.state["steps"].items() if v.get("status") == "ok"]
+        self.report = {}
+
+    # -- reporting -------------------------------------------------------------------------
+    def say(self, fmt, *args):
+        print(fmt % args if args else fmt, file=self.out)
+
+    def note(self, step, message):
+        self.say("  ok   %-10s %s", step, message)
+
+    def skip(self, step, message):
+        self.say("  kept %-10s %s", step, message)
+
+    def warn(self, message):
+        self.say("  warn %s", message)
+
+    def completed(self, step, detail=None):
+        self.state["steps"][step] = {"status": "ok", "at": now_utc(), "detail": detail or {}}
+        save_state(self.state_dir, self.state)
+        if step not in self.done:
+            self.done.append(step)
+
+    def require(self, *steps):
+        """The ordering guard. Raises OrderViolation naming the missing step, live."""
+        for step in steps:
+            if step not in self.done:
+                raise OrderViolation(
+                    step, "refusing to run %r before %r. The order is the point: a lane's name "
+                          "comes from the herdr tab label AT SPAWN, and scaffold files written "
+                          "after a launch leave a lane with no contract." % (steps[-1], step))
+
+    # -- step 1: preflight ----------------------------------------------------------------
+    def step_preflight(self):
+        step = "preflight"
+        name = self.name
+        if not NAME_RE.match(name):
+            raise StepError(step, "space name %r is not a fleet lane name: it must match %s "
+                                  "(lowercase letters, digits, dash, underscore; starting with a "
+                                  "letter)" % (name, NAME_RE.pattern))
+        lane = name + LEADER_SUFFIX
+        if not AGENT_NAME_RE.match(lane):
+            raise StepError(step, "tab label %r would become the lane name, which herdr refuses "
+                                  "(%s): the space name must leave room for %r — at most %d "
+                                  "characters" % (lane, AGENT_NAME_RE.pattern, LEADER_SUFFIX,
+                                                  32 - len(LEADER_SUFFIX)))
+        reserved = Path(os.path.expanduser("~/.pi/agent/rooms/participants")) / ("%s.json" % lane)
+        if reserved.is_file():
+            raise StepError(step, "%r is a reserved human participant name (~/.pi/agent/rooms/"
+                                  "participants/%s.json); a lane started under it would claim a "
+                                  "human's name silently" % (lane, lane))
+
+        # The directory may legitimately not exist yet; create it AND git-init it. That is the
+        # normal path for a new space, not something to refuse.
+        if self.dir.exists() and not self.dir.is_dir():
+            raise StepError(step, "%s exists and is not a directory" % self.dir)
+
+        facts = git_facts(self.dir) if self.dir.exists() else {"repo": False}
+        self.report["git_before"] = facts
+        if facts.get("repo"):
+            foreign = foreign_dirty_entries(self.dir)
+            if foreign and not self.opt.allow_dirty:
+                raise StepError(step, "%s has a dirty tree (%d entr%s that are not this "
+                                      "scaffolding's own files) — a scaffold landing must "
+                                      "never be mistaken for product work, so it is refused. "
+                                      "Commit or stash it, or pass --allow-dirty and own the "
+                                      "ambiguity. Entries: %s" % (
+                                          self.dir, len(foreign),
+                                          "y" if len(foreign) == 1 else "ies",
+                                          "; ".join(foreign[:5])))
+            if foreign:
+                self.warn("proceeding with %d foreign dirt entr%s because --allow-dirty was "
+                          "given: %s" % (len(foreign), "y" if len(foreign) == 1 else "ies",
+                                         "; ".join(foreign[:5])))
+        if not facts.get("repo") and self.dir.exists() and any(self.dir.iterdir()):
+            # A non-empty directory with no repository: fine (git init happens next), but the
+            # entries are not ours to interpret, so say so rather than assuming.
+            self.warn("%s already holds entries and is not a git repository" % self.dir)
+        self.state["lane"] = lane
+        self.completed(step, {"lane": lane, "git": facts})
+        self.note(step, "%s → lane %r; git %s" % (
+            self.dir, lane,
+            "branch %s at %s%s" % (facts.get("branch"), facts.get("head"),
+                                   "" if not facts.get("dirty") else " (DIRTY, allowed)")
+            if facts.get("repo") else "no repository yet"))
+        return True
+
+    # -- step 2: directory ----------------------------------------------------------------
+    def step_directory(self):
+        step = "directory"
+        self.require("preflight")
+        created = []
+        if not self.dir.exists():
+            self.dir.mkdir(parents=True)
+            created.append(str(self.dir))
+        facts = git_facts(self.dir)
+        if not facts["repo"]:
+            git(self.dir, "init", "--quiet", ".")
+            facts = git_facts(self.dir)
+            created.append("git init")
+        if facts["repo"] and not facts["head"]:
+            # An empty repo has no HEAD, and "record HEAD before and after" needs one.
+            git(self.dir, "-c", "user.name=space-create", "-c", "user.email=space-create@localhost",
+                "commit", "--allow-empty", "--quiet", "-m", "space-create: empty initial commit")
+            facts = git_facts(self.dir)
+            created.append("empty initial commit")
+        if facts.get("dirty") and not self.opt.allow_dirty and foreign_dirty_entries(self.dir):
+            raise StepError(step, "the tree became dirty while preparing it — refusing")
+        after = git_facts(self.dir)
+        self.report["git_after_directory"] = after
+        self.completed(step, {"created": created, "git": after})
+        self.note(step, "%s%s; branch %s at %s" % (
+            "created " + ", ".join(created) + " → " if created else "already present, ",
+            self.dir, after.get("branch"), after.get("head")))
+        return True
+
+    # -- step 3: scaffold -----------------------------------------------------------------
+    def step_scaffold(self):
+        step = "scaffold"
+        self.require("directory")
+        content = scaffold_content(self.name, self.dir, self.template)
+        actions = {}
+        for rel, text in content.items():
+            path = self.dir / rel
+            if path.exists():
+                existing = path.read_text(encoding="utf-8", errors="replace")
+                if STUB in existing:
+                    if existing == text:
+                        actions[rel] = "unchanged stub"
+                        self.skip(rel, "already ours and still a stub")
+                    else:
+                        # A stub we own, edited but not filled (e.g. re-run with another
+                        # template). Regenerate: the marker says the agent has not decided.
+                        write_atomic(path, text)
+                        actions[rel] = "regenerated stub"
+                        self.note(rel, "regenerated (still carried a stub marker)")
+                    continue
+                actions[rel] = "kept (agent-owned: no stub marker)"
+                self.skip(rel, "kept — no %s marker, so an agent has filled it; not clobbering"
+                          % STUB)
+                continue
+            write_atomic(path, text)
+            actions[rel] = "wrote"
+            self.note(rel, "wrote the stub")
+        self.report["scaffold"] = actions
+        written = sum(1 for a in actions.values() if a.startswith("wrote") or a.startswith("regen"))
+        self.completed(step, {"actions": actions})
+        self.say("  ok   %-10s %d of %d file(s) written, %d kept" % (
+            step, written, len(content), len(content) - written))
+        return True
+
+    # -- step 4: herdr workspace ----------------------------------------------------------
+    def step_workspace(self):
+        step = "workspace"
+        self.require("scaffold")
+        if self.herdr_skipped:
+            self.state["herdr"] = {"skipped": self.herdr_skipped}
+            self.completed(step, {"skipped": self.herdr_skipped})
+            self.skip(step, "skipped: %s" % self.herdr_skipped)
+            return False
+
+        existing = self.herdr.find_workspace(self.name)
+        if existing:
+            ws, tab, pane = existing["workspace_id"], existing.get("active_tab_id"), None
+            self.note(step, "reusing workspace %s (label %r already exists)" % (ws, self.name))
+            panes = self.herdr.call("pane", "list", "--workspace", ws).get("panes", [])
+            record_pane = panes[0] if panes else None
+            pane = (record_pane or {}).get("pane_id")
+        else:
+            # The directory EXISTS by now — created by step 2. herdr does not create it and does
+            # not error when it is absent; the pane silently falls back to $HOME.
+            if not self.dir.is_dir():
+                raise StepError(step, "%s does not exist; refusing to ask herdr for a pane there, "
+                                      "because herdr would silently give it $HOME"
+                                 % self.dir)
+            created = self.herdr.workspace_create(self.name, self.dir)
+            ws = created["workspace"]["workspace_id"]
+            tab = created["tab"]["tab_id"]
+            root_pane = created.get("root_pane") or {}
+            pane = root_pane.get("pane_id")
+            record_pane = root_pane
+            self.note(step, "created workspace %s with tab %r" % (ws, created["tab"].get("label")))
+            if created["tab"].get("label") != self.name:
+                self.warn("herdr named the new tab %r (a fresh tab is auto-named with a bare "
+                          "number); it will be renamed before any lane starts"
+                          % created["tab"].get("label"))
+
+        if not pane:
+            raise StepError(step, "workspace %s has no pane to launch into" % ws)
+
+        # Measure the pane's cwd FROM THE PROCESS. The workspace record echoes the argument we
+        # passed, so it cannot prove the argument was honoured.
+        reading = pane_cwd(self.herdr, pane, record_pane if isinstance(record_pane, dict) else None)
+        want = os.path.realpath(str(self.dir))
+        if reading["cwd"] is None:
+            self.warn("could not read the pane's cwd from its process (%s); falling back to the "
+                      "workspace record, which only reflects what was REQUESTED"
+                      % reading.get("process_info_error", "no reading"))
+            reading["cwd"] = os.path.realpath(record_pane.get("cwd")) if record_pane and record_pane.get("cwd") else None
+            reading["source"] = "workspace_record (weak)"
+        if reading["cwd"] != want:
+            try:
+                self.herdr.workspace_close(ws)
+                closed = "closed the workspace it had just created"
+            except HerdrError as exc:
+                closed = "could not even close it (%s)" % exc
+            raise StepError(step, "the pane's cwd is %r, not %r (read from %s). herdr does not "
+                                  "create a missing --cwd and does not error: it falls back to "
+                                  "$HOME. Refusing to write a space into the wrong tree; %s."
+                           % (reading["cwd"], want, reading["source"], closed))
+
+        self.state["herdr"] = {"workspace_id": ws, "tab_id": tab, "pane_id": pane, "cwd": reading}
+        self.completed(step, {"workspace_id": ws, "pane_id": pane, "cwd": reading})
+        self.note(step, "workspace %s / pane %s, cwd %s verified from the %s"
+                  % (ws, pane, reading["cwd"], reading["source"]))
+        return True
+
+    # -- step 5: tab ----------------------------------------------------------------------
+    def step_tab(self):
+        step = "tab"
+        self.require("workspace")
+        herdr_state = self.state.get("herdr") or {}
+        if herdr_state.get("skipped"):
+            self.completed(step, {"skipped": herdr_state["skipped"]})
+            self.skip(step, "skipped: %s" % herdr_state["skipped"])
+            return False
+        ws = herdr_state["workspace_id"]
+        label = self.name + LEADER_SUFFIX
+        tab = self.herdr.find_tab(ws, label)
+        if tab:
+            self.note(step, "tab %s already carries %r" % (tab["tab_id"], label))
+        else:
+            active = herdr_state.get("tab_id")
+            if not active:
+                active = self.herdr.workspace_get(ws).get("active_tab_id")
+            before = self.herdr.tab_get(active).get("label")
+            self.herdr.tab_rename(active, label)
+            tab = self.herdr.tab_get(active)
+            self.note(step, "renamed tab %s from %r to %r" % (active, before, label))
+
+        # Re-read the live label. A rename that returned ok and did not take effect would produce
+        # an unnamed lane, and `pil` refuses a numeric label rather than baking it in — so this is
+        # the last moment the failure is still cheap.
+        live = self.herdr.tab_get(tab["tab_id"])
+        if live.get("label") != label:
+            raise StepError(step, "tab %s reports label %r after the rename, not %r — stopping "
+                                  "before any launch, because a lane's name is taken from this "
+                                  "label at spawn" % (tab["tab_id"], live.get("label"), label))
+        if BARE_NUMBER_RE.match(str(live.get("label"))):
+            raise StepError(step, "tab label is the bare number %r; `pil` refuses it, so the lane "
+                                  "would come up unnamed" % live.get("label"))
+        herdr_state.update({"tab_id": tab["tab_id"], "tab_label": live.get("label")})
+        self.state["herdr"] = herdr_state
+        self.completed(step, {"tab_id": tab["tab_id"], "label": live.get("label")})
+        self.note(step, "tab %s is %r — named BEFORE any launch" % (tab["tab_id"], live.get("label")))
+        return True
+
+    # -- step 6: launch -------------------------------------------------------------------
+    def step_launch(self):
+        step = "launch"
+        self.require("tab", "scaffold")
+        herdr_state = self.state.get("herdr") or {}
+        if herdr_state.get("skipped"):
+            self.completed(step, {"skipped": herdr_state["skipped"]})
+            self.skip(step, "skipped: %s" % herdr_state["skipped"])
+            return False
+        lane = self.state["lane"]
+        pane = herdr_state["pane_id"]
+
+        # The ordering guard, live: re-read the tab label immediately before the launch. Step
+        # order is not enough — something could have renamed the tab in between.
+        expected = self.name + LEADER_SUFFIX
+        live_tab = self.herdr.tab_get(herdr_state["tab_id"])
+        if live_tab.get("label") != expected:
+            raise OrderViolation(
+                step, "refusing to launch: tab %s now reads %r, not %r. The lane name is taken "
+                      "from the tab label at spawn and cannot be fixed in the running process, "
+                      "so launching now produces an unnamed lane."
+                      % (herdr_state["tab_id"], live_tab.get("label"), expected))
+
+        existing = self.herdr.agent_get(lane)
+        if existing and existing.get("name") == lane:
+            self.skip(step, "lane %r is already live on pane %s" % (lane, existing.get("pane_id")))
+            footer = self.verify_footer(pane, allow_retry=False)
+            self.completed(step, {"already_live": True, "footer": footer})
+            return True
+
+        # The pane must be an interactive shell, not an editor, a running command or another
+        # agent. Measured from the process, and only enforced when the reading is real.
+        try:
+            info = self.herdr.pane_process_info(pane)
+            procs = info.get("foreground_processes") or []
+            if procs:
+                pname = (procs[0].get("name") or "").strip()
+                argv = procs[0].get("argv") or []
+                if (pname == "rez" or "keeper" in argv) and lane in " ".join(argv):
+                    # The lane's OWN keeper owns this pane: the lane exists and is asleep.
+                    # Launching again would type into the keeper; waking it is the repair.
+                    raise StepError(
+                        step, "the lane %r already exists and is ASLEEP: its pane is held by "
+                              "`%s`. Not launching a second time into the keeper's pane — "
+                              "`rez wake %s` resumes the lane that is already there."
+                              % (lane, " ".join(argv) or "rez keeper", lane))
+                if pname and pname not in SHELLS and pname != "herdr":
+                    raise StepError(step, "pane %s has %r in the foreground, not a shell; `pane "
+                                          "run` would type the launch line into it"
+                                     % (pane, pname))
+        except HerdrError as exc:
+            self.warn("could not read the pane's foreground process (%s); continuing" % exc)
+
+        command = "env %s pil" % LAUNCH_LINE
+        self.herdr.pane_run(pane, command)
+        self.note(step, "sent to pane %s: %s" % (pane, command))
+        footer = self.verify_footer(pane, allow_retry=True)
+        self.state["herdr"].update({"lane": lane, "footer": footer, "launched": True})
+        self.completed(step, {"pane_id": pane, "lane": lane, "footer": footer})
+        self.note(step, "footer read from pane content: %s" % footer)
+        return True
+
+    def verify_footer(self, pane, allow_retry=True):
+        """Poll pane CONTENT for the footer. herdr's own status is not evidence."""
+        timeout = 5 if not allow_retry else self.opt.launch_timeout
+        interval = 1
+
+        def read():
+            text = self.herdr.pane_text(pane)
+            return footer_line(text, "leader", "leader")
+
+        try:
+            footer = poll(read, timeout, interval, "the pi footer in pane %s to read "
+                                                   "mode:leader profile: leader" % pane)
+        except StepError as exc:
+            tail = ""
+            try:
+                tail = "\n".join(self.herdr.pane_text(pane).splitlines()[-8:])
+            except HerdrError:
+                pass
+            raise StepError("launch", "%s\n  last pane content:\n%s" % (exc, tail))
+        # Reachable BY NAME, not by pane id: agent get resolves the name.
+        agent = self.herdr.agent_get(self.state["lane"])
+        if not agent or agent.get("name") != self.state["lane"]:
+            raise StepError("launch", "the footer reads mode:leader but herdr does not resolve "
+                                      "the name %r (got %r) — the lane is not reachable by name"
+                           % (self.state["lane"], (agent or {}).get("name")))
+
+        # STABILITY: a footer read is a point-in-time fact, and this fleet has a keeper that
+        # hibernates lanes. Measured 2026-12-05: a freshly created space's leader read
+        # mode:leader, and 9s later the pane was held by `rez keeper` with the lane
+        # state=sleeping, reason "idle 3600s (default)" — computed from a session file that did
+        # not exist yet, so a lane that had just started looked idle for an hour. Reporting
+        # "verified" there would be exactly the unverified success this tool exists to prevent.
+        if allow_retry and self.opt.stability_seconds > 0:
+            seen_at = now_utc()
+            time.sleep(self.opt.stability_seconds)
+            again = footer_line(self.herdr.pane_text(pane), "leader", "leader")
+            if not again:
+                hint = self.explain_lost_lane(pane)
+                raise StepError(
+                    "launch", "the footer was read at %s and is GONE %ss later — the lane did "
+                              "not stay up, so this is not a verified launch.%s"
+                              % (seen_at, self.opt.stability_seconds, hint))
+            footer = again
+        return footer
+
+    def explain_lost_lane(self, pane):
+        """Say WHY the footer disappeared, when the pane itself says it."""
+        try:
+            info = self.herdr.pane_process_info(pane)
+        except HerdrError:
+            return ""
+        for proc in info.get("foreground_processes") or []:
+            argv = proc.get("argv") or []
+            if proc.get("name") == "rez" or "keeper" in argv:
+                lane = self.state.get("lane")
+                return ("\n  The pane is now held by `%s` for lane %r: the lane is ASLEEP behind "
+                        "its own keeper, not crashed. Its session file did not exist yet when the "
+                        "keeper measured idleness, so a lane that had just started was counted as "
+                        "idle. `rez wake %s` resumes it; pass --stability-seconds 0 to accept a "
+                        "point-in-time footer instead." % (" ".join(argv) or "rez keeper",
+                                                           lane, lane))
+        return ""
+
+    # -- step 7: beads ---------------------------------------------------------------------
+    def step_beads(self):
+        step = "beads"
+        self.require("directory")
+        if self.opt.no_beads:
+            reason = "--no-beads was given: this space is deliberately not joined to the shared " \
+                     "database, so no durable work is tracked from it"
+            self.state["beads"] = {"joined": False, "reason": reason}
+            self.completed(step, {"joined": False, "reason": reason})
+            self.skip(step, "not joined: %s" % reason)
+            return False
+        if not which("bd"):
+            reason = "bd is not on PATH, so the join could not be attempted"
+            self.state["beads"] = {"joined": False, "reason": reason}
+            self.completed(step, {"joined": False, "reason": reason})
+            self.skip(step, "not joined: %s" % reason)
+            return False
+        facts = git_facts(self.dir)
+        if not facts["repo"]:
+            reason = "%s is not a git repository, so --stealth has no .git/info/exclude to write " \
+                     "and .beads/ would appear as an untracked file" % self.dir
+            self.state["beads"] = {"joined": False, "reason": reason}
+            self.completed(step, {"joined": False, "reason": reason})
+            self.skip(step, "not joined: %s" % reason)
+            return False
+
+        beads_dir = self.dir / ".beads"
+        env = dict(os.environ)
+        if beads_dir.is_dir() and (beads_dir / "metadata.json").is_file():
+            show = run(["bd", "dolt", "show"], cwd=self.dir, env=env, check=False)
+            fields = parse_bd_dolt_show(show.stdout + show.stderr)
+            if fields.get("Database") == "swarm":
+                reading = self.beads_verify()
+                self.state["beads"] = {"joined": True, "reused": True, "reading": reading}
+                self.completed(step, {"joined": True, "reused": True})
+                self.skip(step, "already joined: %s" % reading["summary"])
+                return True
+            raise StepError(step, "%s/.beads exists but bd reports database %r, not 'swarm' — "
+                                  "refusing to re-init over another database"
+                           % (self.dir, fields.get("Database")))
+
+        beads_dir.mkdir(parents=True, exist_ok=True)
+        env["BEADS_DIR"] = str(beads_dir)
+        # cwd IS the space: that is the form where --stealth writes .git/info/exclude. Invoked via
+        # BEADS_DIR from another cwd it writes nothing and leaves an untracked .beads/ behind.
+        run(["bd", "init", "--server", "--server-host", "127.0.0.1", "--server-port", "3307",
+             "--database", "swarm", "-p", "swarm", "--stealth", "--skip-agents",
+             "--non-interactive", "--role", "maintainer"],
+            cwd=self.dir, env=env, timeout=300)
+        reading = self.beads_verify()
+        self.state["beads"] = {"joined": True, "reused": False, "reading": reading}
+        self.completed(step, {"joined": True, "reused": False, "reading": reading})
+        self.note(step, "joined the shared database: %s" % reading["summary"])
+        return True
+
+    def beads_verify(self):
+        show = run(["bd", "dolt", "show"], cwd=self.dir, check=False)
+        fields = parse_bd_dolt_show(show.stdout + show.stderr)
+        dirty = git_facts(self.dir)["porcelain"]
+        beads_untracked = [line for line in porcelain_entries(dirty) if ".beads" in line]
+        ignore = git(self.dir, "check-ignore", "-q", ".beads", check=False)
+        reading = {
+            "database": fields.get("Database"),
+            "host": fields.get("Host"),
+            "port": fields.get("Port"),
+            "beads_ignored": ignore.returncode == 0,
+            "beads_untracked": beads_untracked,
+        }
+        reading["summary"] = "Database %s, Host %s, Port %s, .beads ignored by git: %s" % (
+            reading["database"], reading["host"], reading["port"], reading["beads_ignored"])
+        if reading["database"] != "swarm" or reading["host"] != "127.0.0.1":
+            raise StepError("beads", "bd dolt show reports %r on %r, not swarm on 127.0.0.1"
+                           % (reading["database"], reading["host"]))
+        if not reading["beads_ignored"]:
+            raise StepError("beads", ".beads is NOT git-ignored after the join; --stealth is what "
+                                     "writes .git/info/exclude, and it only does so when cwd is "
+                                     "the space")
+        if beads_untracked:
+            raise StepError("beads", "the join left untracked entries: %r" % beads_untracked)
+        return reading
+
+    # -- step 8: mirror -------------------------------------------------------------------
+    def step_mirror(self):
+        step = "mirror"
+        self.require("scaffold")
+        repo = find_repo_root(self.opt.repo_root)
+        rel = rel_to_home(self.dir)
+        if self.opt.no_mirror:
+            self.report["mirror"] = {"skipped": "--no-mirror"}
+            self.completed(step, {"skipped": "--no-mirror"})
+            self.skip(step, "skipped: --no-mirror")
+            return False
+        if repo is None:
+            reason = ("could not locate the yellowstone checkout (no test/verify-space-scaffold.sh "
+                      "above %s or the cwd); pass --repo-root <path>. Registration in the gate "
+                      "needs it, so the next step will be skipped too"
+                      % Path(os.path.realpath(__file__)).parent)
+            self.report["mirror"] = {"skipped": reason}
+            self.report["repo_root"] = None
+            self.completed(step, {"skipped": reason})
+            self.skip(step, "skipped: %s" % reason)
+            return False
+        self.report["repo_root"] = str(repo)
+        if rel is None:
+            reason = ("%s is not under %s, so it has no home/ mirror path; the gate maps spaces "
+                      "as home/<path-relative-to-$HOME>" % (self.dir, home_base()))
+            self.report["mirror"] = {"skipped": reason}
+            self.completed(step, {"skipped": reason})
+            self.skip(step, "skipped: %s" % reason)
+            return False
+        mirror = repo / "home" / rel
+        actions = {}
+        for name in SCAFFOLD_FILES:
+            live = self.dir / name
+            target = mirror / name
+            if not live.is_file():
+                actions[name] = "absent live"
+                continue
+            live_text = live.read_text(encoding="utf-8", errors="replace")
+            if target.is_file() and target.read_bytes() == live.read_bytes():
+                actions[name] = "identical"
+                continue
+            if target.is_file() and STUB not in live_text:
+                # Live has been filled in by an agent and the mirror is stale. That is a
+                # DIVERGENCE, and the gate's rule is that only a person decides one: copying in
+                # either direction destroys content. Report it; do not paper over it.
+                actions[name] = "diverged (live edited, mirror stale) — left for a person"
+                self.warn("home/%s/%s diverges: the live file has been edited (no stub marker) "
+                          "and the mirror is stale. Not copying in either direction — the mirror "
+                          "gate will report it and test/space-scaffold.divergences is where a "
+                          "decided difference goes." % (rel, name))
+                continue
+            write_atomic(target, live_text)
+            actions[name] = "mirrored"
+        written = sum(1 for a in actions.values() if a == "mirrored")
+        self.report["mirror"] = {"path": str(mirror), "actions": actions}
+        self.completed(step, {"path": str(mirror), "actions": actions})
+        self.note(step, "%s: %d file(s) mirrored, %d identical, %d divergence(s)" % (
+            mirror, written,
+            sum(1 for a in actions.values() if a == "identical"),
+            sum(1 for a in actions.values() if a.startswith("diverged"))))
+        return True
+
+    # -- step 9: register -----------------------------------------------------------------
+    def step_register(self):
+        step = "register"
+        self.require("mirror")
+        repo = Path(self.report["repo_root"]) if self.report.get("repo_root") else None
+        rel = rel_to_home(self.dir)
+        if repo is None or rel is None:
+            reason = "the mirror step was skipped, and the gate cannot check a space it cannot map"
+            self.report["gate"] = {"skipped": reason}
+            self.completed(step, {"skipped": reason})
+            self.skip(step, "skipped: %s" % reason)
+            return False
+        if self.opt.no_register:
+            self.report["gate"] = {"skipped": "--no-register"}
+            self.completed(step, {"skipped": "--no-register"})
+            self.skip(step, "skipped: --no-register (the space is NOT in the gate's lists)")
+            return False
+
+        gate_path = repo / "test" / "verify-space-scaffold.sh"
+        # Both lists, or neither. register_in_gate re-parses what it is about to write.
+        reg = register_in_gate(gate_path, self.name, rel, dry_run=self.opt.dry_run)
+        if reg["already_present"]:
+            self.skip("gate lists", "%r already in BOTH lists" % self.name)
+        else:
+            self.note("gate lists", "%r added to BOTH lists (bash array + python list)%s" % (
+                self.name, "" if not self.opt.dry_run else " [dry-run]"))
+        for repair in reg["half_updated_repaired"]:
+            self.warn("REPAIRED a half-updated gate: %r was present in the %s list only. Both "
+                      "lists now carry the union, which is the reading that loses nothing."
+                      % (repair["name"], repair["present_in"]))
+
+        if self.opt.dry_run:
+            self.report["gate"] = {"reg": reg, "skipped": "dry-run"}
+            self.completed(step, {"reg": reg, "skipped": "dry-run"})
+            return False
+
+        # The gate reads live files under $SPACE_SCAFFOLD_HOME (default $HOME), and the mirror
+        # was written under home_base(). Pass the base explicitly so the two cannot disagree.
+        gate_env = dict(os.environ)
+        gate_env.setdefault("SPACE_SCAFFOLD_HOME", str(home_base()))
+        proc = run(["bash", str(gate_path)], cwd=repo, env=gate_env, check=False, timeout=600)
+        output = (proc.stdout or "") + (proc.stderr or "")
+        self.report["gate"] = {"rc": proc.returncode, "reg": reg, "output_tail":
+                               "\n".join(output.strip().splitlines()[-6:])}
+        ok_line = next((line.strip() for line in output.splitlines()
+                        if line.strip().startswith("ok") and self.name in line), None)
+        if proc.returncode != 0:
+            raise StepError(step, "the scaffold gate failed (rc=%s) after registration.\n%s"
+                           % (proc.returncode, "\n".join(output.strip().splitlines()[-25:])))
+        if not ok_line:
+            raise StepError(step, "the gate exited 0 but printed no ok line for %r. A space "
+                                  "absent from the gate is not checked, so silence there is not a "
+                                  "pass — and this step will not report one." % self.name)
+        self.completed(step, {"rc": proc.returncode, "ok_line": ok_line})
+        self.note(step, "gate rc=0 for %r: %s" % (self.name, ok_line))
+        return True
+
+    # -- step 10: verify ------------------------------------------------------------------
+    def step_verify(self):
+        step = "verify"
+        after = git_facts(self.dir)
+        self.report["git_after"] = after
+        before = self.report.get("git_before") or self.state.get("steps", {}).get(
+            "preflight", {}).get("detail", {}).get("git", {})
+        files = {}
+        for name in SCAFFOLD_FILES:
+            path = self.dir / name
+            files[name] = {"path": str(path), "sha256": sha256(path) if path.is_file() else None}
+        self.report["files"] = files
+        self.completed(step, {"git_after": after, "files": files, "git_before": before})
+        return True
+
+    # -- driver ---------------------------------------------------------------------------
+    def create(self):
+        steps = [
+            ("1/10 preflight", self.step_preflight),
+            ("2/10 directory", self.step_directory),
+            ("3/10 scaffold", self.step_scaffold),
+            ("4/10 workspace", self.step_workspace),
+            ("5/10 tab", self.step_tab),
+            ("6/10 launch", self.step_launch),
+            ("7/10 beads", self.step_beads),
+            ("8/10 mirror", self.step_mirror),
+            ("9/10 register", self.step_register),
+            ("10/10 verify", self.step_verify),
+        ]
+        self.say("space-create %s → %s (template %s)%s", self.name, self.dir, self.template,
+                 " [dry-run]" if self.opt.dry_run else "")
+        try:
+            for label, fn in steps:
+                self.say("%s:", label)
+                fn()
+        except (StepError, HerdrError) as exc:
+            self.save_partial()
+            self.say("")
+            self.say("space-create: FAILED — %s", exc)
+            self.say("  state: %s (re-run `space-create create %s --dir %s` to repair; it is "
+                     "idempotent)", state_path(self.state_dir, self.name), self.name, self.dir)
+            return EXIT_ERROR
+        return self.report_and_finish()
+
+    def save_partial(self):
+        try:
+            save_state(self.state_dir, self.state)
+        except Exception:  # state is a convenience; never mask the real failure
+            pass
+
+    def report_and_finish(self):
+        stubs = scan_stubs(self.dir)
+        self.state["stubs"] = stubs
+        save_state(self.state_dir, self.state)
+        self.say("")
+        self.say("verified from artefacts:")
+        for name in SCAFFOLD_FILES:
+            info = self.report["files"][name]
+            self.say("  file   %-28s %s", name,
+                     ("sha256 " + info["sha256"][:16] + "…") if info["sha256"] else "MISSING")
+        herdr_state = self.state.get("herdr") or {}
+        if herdr_state.get("workspace_id"):
+            self.say("  herdr  workspace %s (label %r, tab %r, pane %s)", herdr_state["workspace_id"],
+                     self.name, herdr_state.get("tab_label"), herdr_state.get("pane_id"))
+            if herdr_state.get("footer"):
+                self.say("  footer %s", herdr_state["footer"])
+            if herdr_state.get("lane"):
+                self.say("  lane   %r (resolved by name, not pane id)", herdr_state["lane"])
+        elif herdr_state.get("skipped"):
+            self.say("  herdr  skipped: %s", herdr_state["skipped"])
+        beads = self.state.get("beads") or {}
+        if beads.get("joined"):
+            self.say("  beads  %s", beads["reading"]["summary"])
+        else:
+            self.say("  beads  not joined: %s", beads.get("reason", "no attempt"))
+        gate = self.report.get("gate") or {}
+        if gate.get("rc") == 0:
+            self.say("  gate   rc=0")
+        else:
+            self.say("  gate   %s", "skipped: %s" % gate["skipped"] if gate.get("skipped")
+                     else "not run")
+        before_head = (self.report.get("git_before") or {}).get("head")
+        after_facts = self.report.get("git_after") or {}
+        self.say("  git    %s at %s → %s (branch %s)", self.dir, before_head or "(no repository)",
+                 after_facts.get("head"), after_facts.get("branch"))
+        self.say("")
+        if stubs:
+            self.say("space-create: STUBS REMAIN (%d) — exit %d. This is the normal result of a "
+                     "create:", len(stubs), EXIT_STUBS)
+            for hit in stubs:
+                self.say("  %s:%d  %s", hit["file"], hit["line"], hit["text"][:110])
+            self.say("")
+            self.say("  Fill them, then `space-create check %s --dir %s` to confirm. The CLI does "
+                     "not write a space's AGENTS.md, does not tailor the mode prompts, and cannot "
+                     "install a template's skills: naming the stub is the deliverable.", self.name, self.dir)
+            return EXIT_STUBS
+        self.say("space-create: complete — every step ran and no stub marker is left")
+        return EXIT_OK
+
+    # -- other verbs -----------------------------------------------------------------------
+    def check(self):
+        stubs = scan_stubs(self.dir)
+        if stubs:
+            self.say("%d stub(s) remain in %s:", len(stubs), self.dir)
+            for hit in stubs:
+                self.say("  %s:%d  %s", hit["file"], hit["line"], hit["text"][:110])
+            return EXIT_STUBS
+        missing = [n for n in SCAFFOLD_FILES if not (self.dir / n).is_file()]
+        if missing:
+            self.say("no stub markers, but scaffold file(s) missing: %s", ", ".join(missing))
+            return EXIT_ERROR
+        self.say("no stub markers; all five scaffold files present")
+        return EXIT_OK
+
+    def status(self):
+        self.say("space %s → %s", self.name, self.dir)
+        self.say("state  %s", state_path(self.state_dir, self.name))
+        for step, info in sorted((self.state.get("steps") or {}).items()):
+            self.say("  %-10s %s  %s", step, info.get("status"), info.get("at"))
+        facts = git_facts(self.dir) if self.dir.is_dir() else {"repo": False}
+        self.say("git    branch %s head %s dirty=%s", facts.get("branch"), facts.get("head"),
+                 facts.get("dirty"))
+        stubs = scan_stubs(self.dir)
+        self.say("stubs  %d", len(stubs))
+        if self.herdr_skipped:
+            self.say("herdr  skipped: %s", self.herdr_skipped)
+            return EXIT_OK if not stubs else EXIT_STUBS
+        try:
+            ws = self.herdr.find_workspace(self.name)
+            self.say("herdr  workspace %s", ws["workspace_id"] if ws else "NOT FOUND")
+            if ws:
+                for tab in self.herdr.tab_list(ws["workspace_id"]):
+                    self.say("  tab %s %r", tab["tab_id"], tab.get("label"))
+            lane = self.name + LEADER_SUFFIX
+            agent = self.herdr.agent_get(lane)
+            self.say("  lane %r %s", lane,
+                     "live on %s" % agent.get("pane_id") if agent else "NOT RESOLVED BY NAME")
+        except HerdrError as exc:
+            self.say("herdr  %s", exc)
+        return EXIT_OK if not stubs else EXIT_STUBS
+
+    def destroy(self):
+        repo = find_repo_root(self.opt.repo_root)
+        rel = rel_to_home(self.dir)
+        herdr_state = self.state.get("herdr") or {}
+        ws = herdr_state.get("workspace_id")
+        report = {"workspace_before": None, "workspace_after": None}
+        if self.herdr_skipped:
+            self.say("herdr steps skipped: %s", self.herdr_skipped)
+            ws = None
+        else:
+            before = [{"workspace_id": w["workspace_id"], "label": w.get("label")}
+                      for w in self.herdr.workspace_list()]
+            report["workspace_before"] = before
+            if not ws:
+                found = self.herdr.find_workspace(self.name)
+                ws = found["workspace_id"] if found else None
+            if ws:
+                label = self.herdr.workspace_get(ws).get("label")
+                if label != self.name:
+                    raise StepError("destroy", "workspace %s is labelled %r, not %r — refusing to "
+                                               "close somebody else's workspace"
+                                   % (ws, label, self.name))
+                # ORDER: a worktree-backed workspace must give back its checkout BEFORE its tabs
+                # are closed, because `worktree remove --workspace` needs the workspace id that
+                # closing the tab first destroys.
+                worktree = next((w for w in self.herdr.worktree_list()
+                                 if w.get("open_workspace_id") == ws), None)
+                if worktree:
+                    self.note("destroy", "workspace %s is worktree-backed (%s); removing the "
+                                         "worktree FIRST, while the workspace id still exists"
+                              % (ws, worktree.get("path")))
+                    self.herdr.worktree_remove(ws)
+                self.herdr.workspace_close(ws)
+                self.note("destroy", "closed workspace %s" % ws)
+            else:
+                self.say("  kept destroy    no workspace labelled %r", self.name)
+            report["workspace_after"] = [
+                {"workspace_id": w["workspace_id"], "label": w.get("label")}
+                for w in self.herdr.workspace_list()]
+
+        if self.opt.unregister and repo and rel is not None:
+            gate_path = repo / "test" / "verify-space-scaffold.sh"
+            gate_report = unregister_from_gate(gate_path, self.name, dry_run=self.opt.dry_run)
+            self.note("destroy", "%s %r from both gate lists" % (
+                "removed" if gate_report["changed"] else "already absent",
+                self.name))
+            mirror = repo / "home" / rel
+            if mirror.is_dir():
+                shutil.rmtree(mirror)
+                self.note("destroy", "removed mirror %s" % mirror)
+            report["gate"] = gate_report
+
+        if self.opt.purge_dir:
+            if self.dir.is_dir():
+                shutil.rmtree(self.dir)
+                self.note("destroy", "removed %s" % self.dir)
+            report["dir_removed"] = not self.dir.exists()
+        else:
+            self.say("  kept destroy    %s left in place (pass --purge-dir to remove it)", self.dir)
+
+        state_file = state_path(self.state_dir, self.name)
+        if self.opt.purge_dir and state_file.is_file():
+            state_file.unlink()
+        self.say("")
+        self.say("workspace list before: %s", json.dumps(report["workspace_before"]))
+        self.say("workspace list after:  %s", json.dumps(report["workspace_after"]))
+        self.say("directory %s exists: %s", self.dir, self.dir.exists())
+        self.report = report
+        return EXIT_OK
+
+
+def parse_bd_dolt_show(text):
+    fields = {}
+    for line in text.splitlines():
+        m = re.match(r"^\s*(Database|Host|Port)\s*:\s*(\S+)\s*$", line)
+        if m:
+            fields[m.group(1)] = m.group(2)
+    return fields
+
+
+# --------------------------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------------------------
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="space-create",
+        description="Create a fleet space deterministically, or repair a half-created one.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Exit codes: 0 complete · 1 refused/failed · 2 usage · 3 stubs remain (normal).")
+    sub = parser.add_subparsers(dest="verb", required=True)
+
+    def common(p, template=False):
+        p.add_argument("name", help="space name; the tab label is <name>-leader")
+        p.add_argument("--dir", required=True, help="space directory (created if absent)")
+        p.add_argument("--state-dir", default="~/.local/state/space-create",
+                       help="where the resumable state lives (default ~/.local/state/space-create)")
+        p.add_argument("--repo-root", default=None,
+                       help="the yellowstone checkout that holds test/verify-space-scaffold.sh")
+        p.add_argument("--json", action="store_true", help="print the state document at the end")
+        p.add_argument("--dry-run", action="store_true", help="plan only; change nothing")
+        if template:
+            p.add_argument("--template", default=None,
+                           help="a workspace type from ~/.overlord/workspace-templates/<T>.md, "
+                                "or 'none'. Omit it on a re-run to keep the recorded choice. The "
+                                "CLI never chooses one and never installs what it lists - that is "
+                                "an agent step it stubs.")
+
+    for verb, helptext in (
+        ("create", "create every layer, in the enforced order"),
+        ("repair", "alias of create: create is idempotent and repairs"),
+    ):
+        p = sub.add_parser(verb, help=helptext)
+        common(p, template=True)
+        p.add_argument("--allow-dirty", action="store_true",
+                       help="proceed on a dirty git tree (recorded, and warned about)")
+        p.add_argument("--no-beads", action="store_true",
+                       help="do not join the shared beads database (says so in the report)")
+        p.add_argument("--no-mirror", action="store_true", help="do not write the home/ mirror")
+        p.add_argument("--no-register", action="store_true",
+                       help="do not add the space to the gate's two lists or run the gate")
+        p.add_argument("--no-herdr", action="store_true",
+                       help="skip every herdr step (says so; does not pretend)")
+        p.add_argument("--herdr", default="herdr", help="herdr binary (default: herdr)")
+        p.add_argument("--launch-timeout", type=int, default=180,
+                       help="seconds to wait for the footer in pane content (default 180)")
+        p.add_argument("--stability-seconds", type=int, default=15,
+                       help="re-read the footer this many seconds after it first appears and "
+                            "fail if it is gone, because a footer is a point-in-time fact and "
+                            "this fleet's keeper hibernated a fresh lane 9s after launch "
+                            "(default 15; 0 disables)")
+
+    for verb, helptext in (("check", "stub scan only"), ("status", "state plus live reads")):
+        p = sub.add_parser(verb, help=helptext)
+        common(p)
+        p.add_argument("--no-herdr", action="store_true", help="skip the herdr reads")
+        p.add_argument("--herdr", default="herdr")
+        p.add_argument("--stability-seconds", type=int, default=8, help=argparse.SUPPRESS)
+
+    p = sub.add_parser("destroy", help="tear a space down through herdr, in the order that works")
+    common(p)
+    p.add_argument("--purge-dir", action="store_true", help="remove the space directory too")
+    p.add_argument("--unregister", action="store_true", default=True,
+                   help="remove the gate registration and the mirror (default on)")
+    p.add_argument("--keep-registered", dest="unregister", action="store_false")
+    p.add_argument("--no-herdr", action="store_true")
+    p.add_argument("--herdr", default="herdr")
+    p.add_argument("--stability-seconds", type=int, default=8, help=argparse.SUPPRESS)
+    return parser
+
+
+def main(argv=None, herdr=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    herdr_skipped = None
+    if herdr is None:
+        if getattr(args, "no_herdr", False):
+            reason = "--no-herdr was given, so no workspace, tab, pane or footer was touched"
+            herdr = NullHerdr(reason)
+            herdr_skipped = reason
+        else:
+            if not which(args.herdr):
+                reason = "%r is not on PATH, so no herdr step could run" % args.herdr
+                herdr = NullHerdr(reason)
+                herdr_skipped = reason
+            else:
+                herdr = Herdr(args.herdr)
+
+    space = Space(
+        name=args.name,
+        directory=args.dir,
+        template=getattr(args, "template", "none"),
+        herdr=herdr,
+        options=args,
+        herdr_skipped=herdr_skipped,
+        # Bound HERE, not in the signature: a default of `sys.stdout` is evaluated at import time
+        # and would pin the original stream, so redirect_stdout could not capture a run.
+        out=sys.stdout,
+    )
+    verb = args.verb
+    try:
+        if verb in ("create", "repair"):
+            rc = space.create()
+        elif verb == "check":
+            rc = space.check()
+        elif verb == "status":
+            rc = space.status()
+        elif verb == "destroy":
+            rc = space.destroy()
+        else:  # pragma: no cover - argparse rejects unknown verbs
+            parser.error("unknown verb %r" % verb)
+            rc = EXIT_USAGE
+    except StepError as exc:
+        # Every refusal is a message and exit 1, never a traceback: the operator reads this.
+        print("space-create: FAILED — %s" % exc, file=sys.stderr)
+        rc = EXIT_ERROR
+    if getattr(args, "json", False):
+        print(json.dumps({"state": space.state, "report": space.report}, indent=2))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -108,3 +108,36 @@ them byte-identical rather than generating one from the other, because the syste
 unit executes a path outside this repo; making this skill the only copy means
 changing `build-server.sh install-timer` to install from `$SKILL_DIR`, which is a
 larger change and has not been done.
+## 2026-12-04 — the unreadable credential hid a billing block (swarm-thtz)
+
+**Problem.** Two entries above treat "flyctl cannot read `~/.fly/config.yml`" as a
+credential outage whose remedy is an operator login. That reading stopped one step
+short and it cost a day: ask `ub_grm86w` asked the operator for a fly.io token, and
+a lane in `herdr-thtz` was told "the access_token already in `~/.fly/config.yml` is
+rejected". It is not rejected. `flyctl` 0.4.112 simply does not load it, and once
+the same token is exported as `FLY_API_TOKEN` every query works — which is how the
+*actual* reason the builder is down became visible: `machine start` fails with
+`your account has overdue invoices` and `flyctl apps list` marks all nine apps in
+`apothic-ai-hq` `suspended`.
+
+**Change.** A dated paragraph in `SKILL.md` under the supervisor's blind-credential
+text: the exact two commands that export the stored token, the machine-line they
+return, the overdue-invoice refusal quoted verbatim with its Request ID, and the
+org-wide `suspended` state — plus the instruction to export before diagnosing,
+because the wrong diagnosis is what gets escalated.
+
+**Why this approach.** The skill is where a lane reads the remedy, so the remedy has
+to carry the next step. Nothing was changed in code: the supervisor's behaviour is
+right (it cannot pay an invoice), and the export is a two-line command rather than a
+new tool, because a tool that needs the operator's credential to work is the thing
+that failed. Rewriting `flyctl auth login` into the docs was rejected — it refuses
+without a TTY and is the path that produced "unauthenticated" as the recorded cause.
+
+**Tested against.** The commands were run from a lane worktree on 2026-12-04: the
+token export returns `1 machines have been retrieved` with `STATE=stopped`, and the
+start returns the overdue-invoice error quoted above. Nothing was started, and no
+build was run.
+
+**If reverted.** The next lane reads "operator must sign in", files or amends an ask
+for a credential that already exists, and the fleet stays without a builder while the
+real blocker is an invoice. That has now happened twice for the same box.

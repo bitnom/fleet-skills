@@ -50,6 +50,13 @@ while the global default is off — that request is refused with a reason instea
 - The command applies immediately; a hand edit of `settings.json` (the global default) takes effect
   on the next `/reload` or session start.
 - A session that starts with the switch off says so once, so a missing clock is not a mystery.
+- **Per model** (`piPersist.models`, the same settings file) is the third dimension: a map from an
+  exact key — `<provider>/<model id>`, `<model id>`, or `*` — to `true`/`false`. Specificity is total
+  (`provider/id` > `id` > `*`) and **no entry inherits**: a model is excluded only when an entry says
+  `false`. A `true` entry cannot override a global off or a session's own off. The key names the model
+  pi reports as the session's selection, so a router chain is silenced as `fallback/<chain>` — a
+  chain member's own key does not apply. Zero per-request cost: it is a predicate over the injection,
+  not an item.
 
 ## Templates
 

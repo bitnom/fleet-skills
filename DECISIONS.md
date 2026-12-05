@@ -14,6 +14,233 @@ append an entry after landing a change. A few lines per entry, not an essay.
 
 ## Entries
 
+## 2026-12-05 — space creation is a program, not 167 lines of prose (swarm-8poi)
+
+- **Problem:** `workspace-setup` was a hand-executed checklist whose own failure modes are all
+  silent, and all of them are ORDER failures: the lane name comes from the herdr tab label at
+  spawn, so a tab renamed after the launch gives an unnamed lane that runs and looks healthy;
+  scaffold files written after the launch give a lane with no contract; `herdr workspace create
+  --cwd <absent>` neither creates the directory nor errors and the pane falls back to `$HOME`
+  (measured 2026-12-05: `--cwd /tmp/sc-nonexistent-154198` → root pane `cwd: /home/bitnom`, the
+  directory still absent); `bd init` from the wrong cwd writes nothing and leaves an untracked
+  `.beads/`. The gate carries the space list twice (bash `SPACES` array and python `SPACES`
+  list) and updating one is the documented way the step half-works — silently, in both
+  directions.
+- **Change:** `space-create`, a single stdlib-only python3 CLI living in the skill directory
+  (the `ticky` pattern: install to `~/.local/bin`, no subrepo), with `create`/`repair`/`check`/
+  `status`/`destroy`. Ten ordered steps, each reading its own precondition from live state:
+  directory created and git-initialised before herdr is asked for a pane; the pane's cwd read
+  from its PROCESS not the workspace record, with the stray workspace closed on a mismatch; the
+  tab renamed and the live label re-read before any launch; the launch then re-reading the label
+  again and verifying the footer from PANE CONTENT plus the lane resolved by name; both gate
+  lists written or neither, refusing to write when the rewrite would leave them disagreeing;
+  the gate's `ok` line for this space required, because a space absent from the lists is not
+  checked. Idempotent: an existing workspace, tab, live lane, beads join and filled file are all
+  reused, and a foreign-dirty tree is refused while the tool's own five untracked files are not
+  (so a repair is not blocked by the first run). Judgement is stubbed with a `TODO(space-create)`
+  marker and the run exits 3, naming two kinds of stub: the space's own AGENTS.md/mode tailoring,
+  and template installation — which the CLI names and never claims, because
+  `workspace-templates/*.md` are LISTS and installing them is a separate agent step.
+- **Why this approach:** the ordering had to be enforced by code, not by a comment asking a
+  reader to be careful — every failure above produces a healthy-looking lane, so a checklist
+  cannot catch them and a reviewer cannot see them. Rejected: a bash script (the JSON parsing,
+  the state file and the two-list gate editing are all string surgery that bash makes
+  error-prone, and the repo's own gates are moving to python); a wrapper that shells out to the
+  prose steps (it would have to trust the same order); automating template installation (that is
+  the false success the stub exists to prevent); and putting the state inside the space (a fresh
+  clone would inherit a lie, and `.pi/` is mirrored — it lives in
+  `~/.local/state/space-create/`).
+- **Tested:** `test/verify-space-create.py` (new, wired into `test/run.sh gates`), 34 cases, all
+  hermetic — a `FakeHerdr` subclass under the real client, temp dirs, and a COPY of the gate
+  script whose real sha is asserted unchanged. It covers the four required properties (tab named
+  before launch with the ordering guard isolated from the live re-read; re-run repairs and never
+  clobbers a filled file; dirty tree refused; stub scan exits 3 then 0), the two addendum traps
+  (absent directory created and git-initialised; `$HOME` fallback refused with the workspace
+  closed again), both gate lists plus half-updated-gate repair, destroy removing a worktree before
+  closing the workspace, and positive controls (invalid name, a rename herdr did not apply, a
+  footer that never appears, a non-shell foreground, a gate that exits 0 without naming the
+  space). Twelve mutations of the CLI — one guard deleted at a time — were each measured to turn
+  a named case red; the first pass left four surviving mutations, which were test gaps and were
+  closed. The live end-to-end run on a throwaway space is recorded on the bead.
+- **Found while running it end to end, and fixed in the same change:** (i) `os.replace` in the
+  atomic write swapped the inode and left `test/verify-space-scaffold.sh` at `mode 100644`, i.e.
+  registering a space quietly un-executabled a script the gates run directly — the rewrite now
+  carries the original mode over, pinned by a case that asserts `+x` survives. (ii) A footer read
+  is a point-in-time fact: on 2026-12-05 a live throwaway's leader read `mode:leader ... profile:
+  leader` and 9s later the pane was held by `rez keeper` with the lane `state=sleeping, reason
+  "idle 3600s (default)"` — idleness measured from a session file a just-started lane had not
+  written. The launch now re-reads the footer after `--stability-seconds` (default 15, chosen to
+  cover that measured 9s) and fails when it has gone, naming the keeper and `rez wake <lane>`;
+  and a pane held by the lane's OWN keeper is read as "asleep", not as a foreign command, so a
+  repair never types a second launch into the keeper. (iii) A re-run that omitted `--template`
+  defaulted to `none` and regenerated `AGENTS.md` around a different template, silently
+  downgrading the recorded choice; omitting the flag now keeps it.
+- **If reverted:** space creation returns to prose whose failure mode is a lane that looks
+  healthy, and the `$HOME`-fallback class comes back with no error anywhere.
+
+## 2026-12-04 — the scheduling pair: agent-cron (lane prompt) and script-timer (plain timer)
+
+- **Problem:** `agents-cron` ran every task as an isolated `pi --print`: a bare pi with no
+  worker mode and no profile, i.e. native mode (the swarm-4d6q/swarm-vcr9 failure class). The
+  measured cost was no situational awareness, silent failure (`subrouter-flash-daily-refresh`
+  errored twice unnoticed while carrying a stale banned-rule prompt) and no steward owning the
+  outcome in context. The only scheduling skill documented that mechanism.
+- **Change:** the skill is replaced by a PAIR, and both state the same choice in the same
+  words — steward judgement -> agent-cron; deterministic -> script-timer; a headless agent
+  session is not an option. `agent-cron` documents `lane-cron add` (one generated
+  `lane-cron-<name>.{service,timer}` pair per task, enabled through systemctl), the guards and
+  their costs (a working lane queues; on a GOAL lane that queue PAUSES THE GOAL), one catch-up
+  for missed slots, hibernation via `rez wake`, the two-layer dedupe, the `runs.jsonl`
+  history, and the prompt-writing rules (short; name the worker to spawn; say what to report
+  and to whom; carry a dedupe guard; include an exit clause). `script-timer` documents
+  `fleet-task add` — a plain systemd timer running the script directly — and its three
+  required answers: where output goes, how a non-zero exit becomes visible, and how a human or
+  agent learns it has been failing. `prompt-watch` is named as the exemplar of the
+  deterministic class and explicitly must NOT be moved onto a prompt.
+- **Why this approach:** the old skill's advice ("always pass --model, --thinking, --tools")
+  was the workaround for a bare session; the pair removes the bare session instead. Splitting
+  the skill follows the measured rule that a scheduler is chosen by whether judgement is
+  needed, and one generalized skill would have taught "use a prompt" for five-minute scripts,
+  which is strictly worse than the timer that already exists. The old skill is deleted rather
+  than kept beside the new ones: two answers to "how do I schedule this" is how the wrong one
+  survives.
+- **Tested:** `test/verify-lane-cron.py` (new, wired into `test/run.sh gates`), 25 tests: the
+  guards (blocked / draft / withheld / working-queues / dedupe / missed-slot / hibernation /
+  wake failure / one-shot / history / status / prompt drift / missing prompt file), the unit
+  pair's generated contents, the composed-prompt envelope, and the deterministic half's
+  failure path — each guard ALSO run against a mutated copy of the tool with that guard removed
+  and required to fail. Mutation text is asserted to apply, so moving a guard cannot silently
+  turn the proof into a no-op.
+- **If reverted:** the fleet returns to a scheduling skill that documents native-mode headless
+  runs, the migration lane loses the decision the operator asked it to inherit, and the
+  deterministic class loses its failure-visibility contract — the exact silence this bead was
+  filed for.
+- **CORRECTION 2026-12-04 (leader, same day):** the first landing of this entry deleted
+  `agents-cron/SKILL.md` from the tree and removed `~/.agents/skills/agents-cron` live. That
+  was wrong on sequencing, not on shape: agents-cron still runs real tasks (prompt-watch every
+  5 minutes, `herdr-pi-update-check` daily), and removing the documentation of a running
+  mechanism before the replacement is verified is the "removal before verified migration"
+  failure swarm-wyln exists to prevent. Removal is item 4 and is gated on item 3. The file is
+  restored byte-identical (`48139523ef0f…`, 5036 B); the live symlink is the leader's. The
+  new pair stands beside it. What still holds from the paragraph above is that ONE answer should
+  reach a lane at a time — so the old skill is kept with its status written down (this entry,
+  and the README note) rather than left to compete silently.
+
+## 2026-12-04 — agents-cron removed: every task migrated or retired first (swarm-wyln items 3-4)
+
+- **Problem:** the replacement pair (items 1-2) had landed, but `agents-cron` was still the only
+  thing actually scheduling, so both mechanisms ran at once. `~/.agents/cron/tasks.json` held four
+  tasks, every one an isolated `pi --print`: two live (`prompt-watch` every 5 minutes,
+  `herdr-pi-update-check` daily) and two dead FT-35 one-offs from 2026-11-23. The skill said the
+  old mechanism was retained until migration; nothing recorded what had actually been migrated.
+- **Change — the disposition of every task in the registry, with the evidence it fired:**
+
+  | task | disposition | mechanism / owner | first-fire evidence |
+  |---|---|---|---|
+  | `prompt-watch` (every 5 min) | **migrated to fleet-task** | `fleet-task-prompt-watch.timer`, `OnUnitActiveSec=300s`, owner lane `overlord`, runs `/home/bitnom/.overlord/tools/prompt-watch.py tick` and nothing else | fired 17:47:05, 17:52:10, 17:57:11 local on the migration day; run records `20261204T224705Z`, `225210Z`, `225711Z` written by the tool; `fleet-task status` green |
+  | `herdr-pi-update-check` (daily 08:00) | **migrated to lane-cron** | `lc-5a6bba2f`, lane `yellowstone-leader`, `OnCalendar=*-*-* 08:00:00`, prompt file `~/Documents/Fleet/prompts/herdr-pi-update-check.md` | `lane-cron runs` = `delivered`, journal "status was done", and the lane went `done` -> `working` on the delivered prompt |
+  | subrouter provider refresh | **migrated elsewhere — do not recreate** | the Overlord's own `overlord-provider-refresh.{service,timer}` -> `provider-refresh-wake.sh` -> `prompt-deliver.sh`, 6-hourly into lane `overlord` (swarm-n6d1) | already live and firing on the migration day |
+  | `ft35-release-watch` (one-shot 2026-11-23T17:00Z) | **retired** — ran once, errored, the slot is in the past and FT-35 publication is long settled; there is no recurring work in it | — | n/a (record kept in `tasks.json` with `retiredReason`) |
+  | `ft35-pin-install-audit` (one-shot 17:30Z same day) | **retired** — the same FT-35 audit, superseded by the daily update check above | — | n/a |
+
+  `subrouter-flash-daily-refresh` — named in the bead as the banned-rule prompt — was already
+  absent from the registry, so there was nothing to migrate and nothing to rot. The registry file
+  is kept at `~/.agents/cron/tasks.json` with every row disabled and carrying
+  `migratedTo`/`retiredReason`; a byte copy of the pre-migration file is at
+  `~/.agents/cron/tasks.json.pre-wyln-migration-20261204T224529Z.bak` (sha256 `893aa1d3…`).
+
+- **Removal order** (only after both migrations were observed firing): stop and disable
+  `agents-cron.timer` -> delete `agents-cron.{service,timer}` and the `rez-prep.conf` drop-in ->
+  `daemon-reload` -> remove the live `~/.agents/skills/agents-cron` symlink -> remove the package
+  and its version pin from `~/.pi/agent/settings.json` and the tree copy -> remove the skill row
+  from the `leader` profile -> delete the skill directory and the tree drop-in -> add the four
+  destinations to `test/retired-paths.txt`. Units are deleted after disabling and never left
+  enabled against a removed script.
+- **Why this approach:** the mechanism is chosen per task, not per registry. `prompt-watch` is
+  deterministic and stays a timer — waking an agent every five minutes to run a script is strictly
+  worse. The update check needs judgement, but its old owner space (self-improvement) has no live
+  lane; `yellowstone-leader` already owns pi/herdr version skew across the swarm, so the schedule
+  moved there, with the prompt rewritten for that rule (the leader reviews and briefs a worker; it
+  does not apply the change itself). Its per-task model pin (`subrouter-gpt/gpt-6.1-sol`) was
+  dropped deliberately: a lane prompt runs in the lane's own model and profile, which is the
+  point. The retired one-offs keep their history in the registry instead of vanishing.
+- **The exit-code defect this migration exposed.** `prompt-watch` returns non-zero as its NORMAL
+  state: `1` meant BOTH "an action failed" and "a backlog remains and will be retried" until
+  2026-12-04. Wired straight to `OnFailure`, the backlog case alerts every five minutes forever;
+  mapped to success, the failure case is silenced — and the first migrated fire had 23 actions
+  marked not-ok (16 deferred refusals, 7 genuine failures). The Overlord split it at the source (new `4` = outstanding work, nothing failed;
+  `1` = at least one action failed) and the unit maps `case $rc in 3|4) exit 0;; *) exit $rc;;`.
+  Both directions were measured on copies of live state, not inferred: backlog-only tick -> `4` ->
+  unit 0 with no alert; forced failing action -> `1` -> unit `Result=exit-code ExecMainStatus=1`;
+  and the whole `OnFailure` -> record -> guarded-delivery chain was observed with a throwaway task
+  whose alert actually arrived in the lane that owned it. `script-timer`'s checklist gained the
+  rule so the next install does not repeat it. **Coupling to keep in view:** the exit-4 split and
+  the deferred-refusal exclusion are live in `~/.overlord/tools/prompt-watch.py`; at the time of
+  writing the exit-4 hunk was committed at HEAD `018d8e110` and the deferred exclusion was still
+  the Overlord's uncommitted change. Neither is in this branch. A fresh install of this unit
+  against a tree-built tool that lacks only the exit-4 hunk would silence real action failures, and
+  one that lacks only the deferred exclusion would count 16 correct refusals as failures and
+  over-alert — the direction depends on which hunk is missing, so land the two together.
+- **Alert cadence, and why the unit will not shout every five minutes.** A live record in the
+  migration window carried 23 actions marked not-ok, 16 of them deferred refusals (15 lanes asleep
+  under `rez`, 1 working) and 7 genuine failures — six of which are the FT-40 "delivered but the
+  session does not agree" class that needs the durable-write path opened, one a `wake_reapprove`
+  timeout. Mapping those to `OnFailure` unchanged alerts the owning lane every five minutes for days
+  while nothing about the condition changes, which is how an alert becomes noise. The unit's
+  wrapper (`home/.overlord/tools/prompt-watch-timer.sh`, installed byte-identical) therefore
+  rate-limits ONLY `1`, and it rate-limits on a **signature, not a clock**: the sorted set of
+  actions that are `ok=false` AND `deferred=false`, as `lane|action|reason-prefix`, read from the
+  tool's own record. An identical set inside the hour stays quiet; a set that changed in EITHER
+  direction alerts immediately (the measured set went 7 -> 9 members in five minutes, so an
+  hour-long silence on a new failure would be real); `2`, `124`, `127` and any unexpected code
+  still fail and alert on every run. Nine directions measured with a stub tool and fixture
+  records: identical -> 0, gains -> 1, loses -> 1, enlarged repeated -> 0, 4 -> 0, 3 -> 0,
+  2 -> 2, 124 -> 124, window elapsed with the same set -> 1. One trap the live fire caught: dash
+  ABORTS the whole shell with status 2 on a bad arithmetic operand, so a single stray byte in the
+  stamp file turned a suppression into a unit failure (`Illegal number: /usr/bin/zsh`). The script
+  now validates the stamp and treats anything non-numeric as "no previous alert" rather than
+  trusting it; the write that produced that byte was not reproduced and is treated as a transition
+  artifact (the old inline wrapper was swapped while a run was in flight).
+- **Signature rules, after three rounds of measurement.** The comparison is against the UNION of
+  `lane|action` pairs ever seen failing inside the window, not against the previous snapshot: a
+  per-run set cannot express "standing" when a lane crosses `deferred<->failed` as it sleeps, wakes
+  or takes a turn — measured by the Overlord as 9,6,7,9,7,7,5,8 in eight consecutive runs with no
+  trend, and every one of the eight members of the newest set had already failed inside the same
+  hour. So: a pair never seen in this window alerts at once (and the line names it); a known pair
+  returning after being deferred, or a member dropping out, stays quiet; the union resets when the
+  window closes, giving one heartbeat alert on purpose, so a failure that disappears and returns a
+  month later cannot be silent forever. Members carry the record's `action` field, not `kind` — the
+  record has no `kind`, and a lane alone cannot tell a `reapprove` from a `wake_reapprove`. An
+  `exit 1` with no failed action in the record is an UNEXPLAINED mechanism failure: alert every run
+  and store nothing. A record is read only when `phase="done"`, because plan and act are written
+  into the same file and a mid-run read reports `actions=0`. Measured after the change: fresh window
+  -> 1, identical -> 0, drop -> 0, RETURN of a dropped pair -> 0 (the case the snapshot rule got
+  wrong), churn 3->2->3->3 -> one alert for the genuinely new pair then quiet, new pair -> 1 naming
+  it, same lane new action type -> 1, window elapsed -> 1 heartbeat with the union reset, old pair
+  after the reset -> 1, deferred-only -> 1 every run storing nothing, rc 4/3 -> 0, rc 2 -> 2,
+  rc 124 -> 124, unreadable stamp not fatal. The heartbeat's "oldest in window" age saturates at
+  the window by construction, and the line says so ("first seen 49m ago (saturates at the 60m
+  window)"): it answers "is anything still failing, and how recently did it first appear in this
+  window", not "how long has this been broken". A true duration would need a persistent first-seen
+  stamp per pair — exactly the stored state the rolling window removed — and presence, not duration,
+  is the heartbeat's job.
+- **Also corrected while using the pair:** `script-timer` told the reader to run
+  `prompt-watch.py run` — the subcommand is `tick`, so a verbatim install would have failed every
+  five minutes; and `--print` was described as writing nothing, while it does write the task
+  record (`~/.local/state/fleet-tasks/<name>/task.json`), so a following `add` needs `--replace`.
+  Both are doc fixes in the skill; the `--print` side effect is left in the tool and recorded here
+  as a follow-up rather than changed in this bead.
+- **Tested:** `prompt-watch`: three live fires plus the direction proofs above; 
+  `herdr-pi-update-check`: `lane-cron fire --dry-run`, then a real `systemctl --user start` of the
+  unit, with delivery observed in the lane; `lane-cron status` and `fleet-task status` both green
+  afterwards; `bash test/run.sh gates` on the branch.
+- **If reverted:** restoring the units would enable a scheduler whose dispatcher has been removed
+  (units pointing at a missing script — the silent nightly failure this bead exists to prevent),
+  and restoring `agents-cron` wholesale would put two mechanisms on the same tasks again. Keeping
+  the pair but dropping the exit-code mapping returns either the five-minute alert storm or the
+  silence; dropping `test/retired-paths.txt` lets a mirror relink a skill directory that no longer
+  exists.
+
 ## 2026-11-29 — herdr skill: worktree is the default spawn, `herdr tab create` the exception
 
 - **Problem:** `## Start and coordinate an agent` presented `herdr tab create` first and

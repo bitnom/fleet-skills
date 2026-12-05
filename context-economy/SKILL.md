@@ -26,8 +26,8 @@ A condition built only from what you want (commit landed, file exists, test gree
 
 Lifetime decides the mechanism: a wait inside this session can be a `bash_bg` loop or a
 `monitor`; a wait that must survive a session restart belongs in `systemd-run --user
---on-active=…` or an `agents-cron` task, paired with a prompt to this pane — nothing scheduled
-wakes an idle session by itself.
+--on-active=…` or in `agent-cron` (a labelled prompt into this lane) — nothing scheduled
+wakes an idle session by itself, and a deterministic job belongs in `script-timer` instead.
 
 Give stalled checks a ~45 s grace window, so the brief idle between a nudge and pickup does not false-fire. Print exactly one line per terminal state, carrying diagnostic state (agent status, dirty file count, timestamp, last log line) so the woken turn needs no recon round trip.
 

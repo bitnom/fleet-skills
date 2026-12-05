@@ -432,6 +432,27 @@ The credential itself is an operator action: a token stored in `~/.fly/config.ym
 that works as `FLY_ACCESS_TOKEN` but is not read by `flyctl` cannot be repaired
 headlessly (`flyctl auth login` refuses without a TTY, measured).
 
+**The credential works; what blocks a start is billing — measured 2026-12-04.**
+`flyctl` refusing to read `~/.fly/config.yml` is a config-loading defect, not a
+dead credential, and it hides the box's real state. Export the stored token and
+the same binary answers:
+
+```bash
+TOK=$(grep -m1 '^access_token:' ~/.fly/config.yml | sed 's/^access_token:[[:space:]]*//')
+FLY_API_TOKEN="$TOK" flyctl machine list -a open-surrealdb-ds-builder   # -> 87477e0cd01748, STATE=stopped
+FLY_API_TOKEN="$TOK" flyctl machine start 87477e0cd01748 -a open-surrealdb-ds-builder
+```
+
+The start is then refused for a reason no token can fix: `Error: failed to start
+VM 87477e0cd01748: your account has overdue invoices, please update your payment
+method and pay any outstanding invoices` (Request ID
+`01M90GWW8FD40E0VDRFK4F2KAY-iad`), and `flyctl apps list` reports **all nine** apps
+in `apothic-ai-hq` as `suspended`. An overdue invoice suspends the whole org, so
+neither `machine start` nor the "rebuild the builder" fallback can proceed until it
+is paid. Diagnose with the token exported: otherwise the answer recorded is
+"unauthenticated" while the actual cause is billing, which is what ask `ub_grm86w`
+said for a day.
+
 **Prove the decision without spending anything.** `build-server-supervise.sh
 --what-would-it-do` (older alias: `--dry-run`) reads the verdict, advances the
 local grace timers and logs what it would do — including "would stop … for

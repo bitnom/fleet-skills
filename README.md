@@ -38,22 +38,39 @@ ln -sfn ~/Code/fleet-skills/<name> ~/.agents/skills/<name>
 | `context-economy` | `~/.agents/skills/context-economy` |
 | `pi-hermes-memory-usage` | `~/.agents/skills/pi-hermes-memory-usage` |
 | `pi-persist-usage` | `~/.agents/skills/pi-persist-usage` |
-| `agents-cron` | `~/.agents/skills/agents-cron` |
-| `subrouter-provider-ops` | `~/.agents/skills/subrouter-provider-ops` |
+| `agent-cron` | `~/.agents/skills/agent-cron` |
+| `script-timer` | `~/.agents/skills/script-timer` |
 | `mcpdo` | `~/.agents/skills/mcpdo` |
+
+`agent-cron` and `script-timer` are the replacement pair for `agents-cron`: the first fires a
+labelled prompt into the agent's own lane, the second is a plain systemd timer for deterministic
+work. `agents-cron` was **removed** on 2026-12-04 (swarm-wyln item 4) after every task in its
+registry had been migrated or retired with a reason and the replacement had been observed firing:
+`prompt-watch` is now `fleet-task-prompt-watch.timer`, `herdr-pi-update-check` is a `lane-cron`
+prompt into the yellowstone leader, the subrouter provider refresh was already the Overlord's own
+`overlord-provider-refresh.timer`, and the two FT-35 one-offs were retired. The disposition table,
+the removal order and what breaks if reverted are in `DECISIONS.md` under 2026-12-04. The
+`~/.agents/skills/agents-cron` destination is listed in `test/retired-paths.txt`, so the installer
+suite fails if it is ever linked again; documentation for a running mechanism is still not removed
+before the mechanism is, which is why this paragraph and the skill were kept until item 4.
 
 `mcpdo` is upstream-owned by `modelcontextprotocol/inspector`; its `repo` row in `skills/skills.tsv`
 lets `skills-sync.sh` install it from that source wherever no checkout exists.
-
-`subrouter-provider-ops` arrived here on 2026-11-10 from the load path itself: it was
-hand-authored straight into `~/.agents/skills` as a plain directory, with no history to
-diff and no copy anywhere else. This tree is now its home, and it has a `repo` row in
-`skills/skills.tsv` so `skills-sync.sh install` links it on any host.
 
 `llm-provider-benchmark` moved the other way on 2026-12-03: benchmarking providers is an
 Overlord concern, not a fleet-wide one, so it now lives at
 `~/.overlord/skills/llm-provider-benchmark` (mirrored at `home/.overlord/skills/` in this
 repo) and is no longer installed as a fleet skill.
+
+`subrouter-provider-ops` followed it on 2026-12-04 (swarm-nhdj) for the same reason, one step
+stronger: provider stewardship is the Overlord's work, so a fleet-wide copy is an invitation for a
+lane outside that stewardship to act on providers. It now lives at
+`~/.overlord/skills/subrouter-provider-ops`, mirrored at `home/.overlord/skills/` in this repo;
+its row is gone from `skills/skills.tsv` so `skills-sync.sh install` no longer publishes it as a
+fleet skill, and `~/.agents/skills/subrouter-provider-ops` is a symlink into the Overlord space, so
+the fleet path resolves through the space rather than the other way round. The skill's own recipes
+still call `~/.agents/skills/subrouter-provider-ops/scripts/...`; that path is the space symlink and
+still resolves, which is why its content is unchanged by the move.
 
 Two fleet-authored skills deliberately live elsewhere, because the convention is "the repo it belongs
 to", and they belong to a space or a package rather than to the fleet at large:
@@ -112,7 +129,7 @@ not a directory-wide exemption for fleet skills.
 
 ```bash
 for s in beads lane-identity pi-goal-contracts pi-rooms-protocol context-economy \
-         pi-hermes-memory-usage pi-persist-usage agents-cron overlord-operations; do
+         pi-hermes-memory-usage pi-persist-usage agent-cron script-timer overlord-operations; do
   printf '%-26s %s\n' "$s" "$(readlink -f ~/.agents/skills/$s/SKILL.md || echo BROKEN)"
 done
 sha256sum ~/.pi/agent/skills/profile-config/SKILL.md   # must equal the pi-profile-switch fork's

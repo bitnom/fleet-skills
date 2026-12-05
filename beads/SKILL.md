@@ -209,6 +209,30 @@ behaviour of *this setup*, not as universal `bd` behaviour; re-measure before qu
 For the attribution on the earlier rule in this file: the `bd count`/gate measurement was
 `lfm3-leader`'s; the skill change is this lane's.
 
+**UPDATED 2026-12-04 — the shim now says so, so stop reading the success line to find out.** The
+section above is kept as measured; what changed is only that the no-op is no longer silent. `bd close`
+on a bead that is already closed now prints the closure actually on record, delegates nothing, and
+exits **4**:
+
+```
+bd shim: swarm-b2c was ALREADY closed at 2026-11-26T22:22:40Z - its closure was not changed.
+  closure on record: landed as §57 in fc6a10b45 …
+  to change the closure, reopen first: bd reopen swarm-b2c && bd close swarm-b2c --reason "..."
+```
+
+- **Exit status is the cheap discriminator:** `0` — this call wrote the closure; `4` — at least one
+  id was already closed and nothing was written for it; anything else — the real `bd` failed and its
+  own status was passed through. `--force` does **not** bypass it (it keeps its assignment/gate
+  meaning), and a mixed `bd close <closed> <open>` still closes the open one, then exits 4.
+- **Everything above still holds about the REASON field.** A second close does not write the reason,
+  so a backfill still needs `bd reopen` first, and the table above is still the measurement that
+  shows it. The two success renderers are also still what a *delegated* (open) close prints.
+- **The check fails open.** It is a pre-read of the bead (`bd show <id> --json`); if the state cannot
+  be read — no such bead, an older `bd` without `--json`, a parse error — the close is passed through
+  exactly as before rather than refused.
+- **In a script:** `bd close "$id" || [ $? -eq 4 ]` is the idempotent form; treat 4 as "already
+  closed, nothing to do", never as a failure to retry.
+
 ## A bead with no `project:` label is an anomaly
 
 The label is how every space's work is separated, and nothing enforces it — so an unlabelled bead
@@ -274,6 +298,24 @@ shows as `pane-in-another-project`. Both are the claim's fault, not bdi's.
 | pane `display_agent` | session-independent fallback that survives `/new` in the same pane. |
 
 So the rule for a lane is short: **claim with `bd update <id> --claim` (or `--status in_progress`) and the join is written; stop with `--status open` or `bd close` and it is cleared.** One pane joins one bead, hence the clear.
+
+### Three exceptions, all measured 2026-12-04
+
+The "maintained for you" line above is true on a **fresh** claim. It is not true on a repeat.
+
+1. **`--claim` is not idempotent as a publish path.** On a bead that is already claimed it exits
+   `issue already claimed by <lane>` and publishes **nothing** — no join, no `display_agent`. A
+   long-running epic therefore never re-establishes its binding after a pane restart, a `/new`,
+   or a `--clear-display-agent`. **Publish at lane start from the assigned `in_progress` bead**,
+   not only on a new claim.
+2. **A claim means EXECUTING, not owning or waiting.** A bead that cannot progress — an unblock
+   ask awaiting the operator — belongs in `status=blocked` with the ask id in its notes, and the
+   claim **released**. An idle lane holding a claim reads as *stopped mid-work* to the fleet's
+   stall check, so a decision-await left `in_progress` manufactures a false stall on the very lane
+   that is waiting correctly. (Epics are exempt: a container is not an execution.)
+3. **`--clear-display-agent` is scoped to the publishing `--source`** and a mismatch **exits 0
+   having cleared nothing** — it reports success for work it did not do. Clear with the source
+   that published the binding, and read the binding back rather than trusting the exit code.
 
 If you ever do write it by hand:
 

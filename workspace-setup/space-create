@@ -80,6 +80,14 @@ STUB = "TODO(space-create)"
 # project half is dropped and the lane falls back to the native prompt, losing its role contract.
 LAUNCH_LINE = "PI_MODE=leader PI_PROFILE=leader PI_MODE_CONFIRM_PROJECT=1"
 
+# The role-record marker that tells lane-supervise this lane is a FIXTURE (swarm-w5xt). `pil` writes
+# it into ~/.local/state/pil/roles/<lane>.env from the LAUNCHING ENVIRONMENT, and the supervisor skips
+# any record carrying it: an E2E fixture destroys its own workspace and pane, so a record that
+# outlives the teardown is not an outage and must never red the keep-alive unit every 60 seconds.
+# Only --fixture puts it on the launch line, so a real space cannot acquire it, and a record with no
+# marker stays REAL -- absence is the safe default.
+FIXTURE_ENV = "PI_LANE_FIXTURE"
+
 SCAFFOLD_FILES = (
     "AGENTS.md",
     ".pi/launch.env",
@@ -750,6 +758,26 @@ def state_path(state_dir, name):
     return Path(state_dir) / ("%s.json" % name)
 
 
+def pil_state_dir():
+    """The pil state root, honouring XDG_STATE_HOME exactly as pil and lane-supervise do."""
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return Path(base) / "pil"
+
+
+def lane_records(lane):
+    """The pil records that keep a lane discoverable after its workspace is gone.
+
+    BOTH of them (swarm-w5xt). `lane-supervise` discovers by the role file and then resumes whatever
+    has a persisted pane, so removing only one leaves the other reporting a human-actionable outage
+    every minute forever: measured 2026-12-05 on `space-create-e2e-leader`, whose workspace and pane
+    were gone while both records survived (and the supervise record was refreshed AFTER the pane
+    died). The session record is deliberately NOT here: pi writes it, it describes a conversation
+    rather than a lane, and it is what a resume needs.
+    """
+    root = pil_state_dir()
+    return [root / "roles" / ("%s.env" % lane), root / "supervise" / ("%s.json" % lane)]
+
+
 def load_state(state_dir, name):
     p = state_path(state_dir, name)
     if not p.is_file():
@@ -1099,6 +1127,11 @@ class Space:
             self.warn("could not read the pane's foreground process (%s); continuing" % exc)
 
         command = "env %s pil" % LAUNCH_LINE
+        if getattr(self.opt, "fixture", False):
+            # The marker rides the launch line, not a file written here: pil is what writes the role
+            # record, and the record is what discovery reads. Keeping the two in one writer is what
+            # makes a leaked fixture impossible rather than merely unlikely.
+            command += " %s=%s" % (FIXTURE_ENV, self.name)
         self.herdr.pane_run(pane, command)
         self.note(step, "sent to pane %s: %s" % (pane, command))
         footer = self.verify_footer(pane, allow_retry=True)
@@ -1551,6 +1584,28 @@ class Space:
                 {"workspace_id": w["workspace_id"], "label": w.get("label")}
                 for w in self.herdr.workspace_list()]
 
+        # BOTH SIDES (swarm-w5xt). Closing the workspace retires the lane, but pil's records are
+        # what DISCOVERY reads, so a teardown that leaves them behind reports a human-actionable
+        # outage every 60 seconds forever and masks the next real lane outage. This runs even with
+        # --no-herdr, because the records are the half that outlives everything else.
+        lane = self.name + LEADER_SUFFIX
+        pil_report = []
+        for record in lane_records(lane):
+            if not record.is_file():
+                pil_report.append({"record": str(record), "state": "absent"})
+                continue
+            if self.opt.dry_run:
+                pil_report.append({"record": str(record), "state": "would remove"})
+                continue
+            try:
+                record.unlink()
+                pil_report.append({"record": str(record), "state": "removed"})
+            except OSError as exc:
+                pil_report.append({"record": str(record), "state": "FAILED: %s" % exc})
+        report["pil_records"] = pil_report
+        for row in pil_report:
+            self.say("  pil record  %s %s", row["state"], row["record"])
+
         if self.opt.unregister and repo and rel is not None:
             gate_path = repo / "test" / "verify-space-scaffold.sh"
             gate_report = unregister_from_gate(gate_path, self.name, dry_run=self.opt.dry_run)
@@ -1579,6 +1634,13 @@ class Space:
         self.say("workspace list after:  %s", json.dumps(report["workspace_after"]))
         self.say("directory %s exists: %s", self.dir, self.dir.exists())
         self.report = report
+        if any(str(row["state"]).startswith("FAILED")
+               for row in report.get("pil_records") or []):
+            # Not fatal to the workspace (it is already closed), but a success report here would be a
+            # lie the operator cannot see: the unit reds in a minute, forever.
+            self.say("destroy FAILED to remove a pil record; lane-supervise will report %r as an "
+                     "outage every minute until it is removed", lane)
+            return EXIT_ERROR
         return EXIT_OK
 
 
@@ -1628,6 +1690,9 @@ def build_parser():
         common(p, template=True)
         p.add_argument("--allow-dirty", action="store_true",
                        help="proceed on a dirty git tree (recorded, and warned about)")
+        p.add_argument("--fixture", action="store_true",
+                       help="mark the lane as an E2E FIXTURE (%s=<name> on the launch line), so "
+                            "lane-supervise never resumes it if the teardown leaks" % FIXTURE_ENV)
         p.add_argument("--no-beads", action="store_true",
                        help="do not join the shared beads database (says so in the report)")
         p.add_argument("--no-mirror", action="store_true", help="do not write the home/ mirror")

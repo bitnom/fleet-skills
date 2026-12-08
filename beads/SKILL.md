@@ -269,6 +269,8 @@ Beads link in three ways. They are all rows in the `dependencies` table, disting
 
 **Which link to use:** parent/child when one bead is a sub-task of another; blocks when one bead cannot proceed until another is done; relates_to when two beads are connected but neither blocks nor contains the other. Do not use parent/child for "related to" — that creates a false hierarchy.
 
+**Two beads about ONE defect: dependency, not parenting.** The test is whether they share a *deliverable* or a *defect with an order between two ends of it*. Parent/child says one bead is part of the other, so **closing the parent waits on the child** — the wrong shape when the second bead is downstream of the first, because it inverts the order every later close follows. A blocks-dependency expresses order and leaves each bead with its own owner. Measured 2026-12-08 (`swarm-4nny` the mirror-gate half + `swarm-clp3` the installer half of one undeployed-file defect): parenting would have made closing the gate bead wait on installer work that the gate must verify first. Use `bd dep add <downstream> <upstream>` and state the boundary in a comment on **both** beads so one defect never gets two workers with one owner each.
+
 ## What Belongs In Beads
 
 **Default to Beads whenever work is durable, shared, or resumable.** Before starting substantive project work, search for and inspect its bead, then claim it. Add progress, blockers, dependencies, decisions and handoffs to the existing record; create a correctly labeled bead when durable work has no tracker entry yet. Treat local TODOs as execution checklists only, not project status. Close only after checking the artifact and record the evidence in the close reason.

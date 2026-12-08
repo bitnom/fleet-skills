@@ -12,6 +12,38 @@ append an entry after landing a change. A few lines per entry, not an essay.
 - **Tested:** what it was tested against, and what happened
 - **If reverted:** what breaks
 
+## 2026-12-08 — a dry run is a plan, not a partial create (swarm-t0h4)
+
+- **Problem:** `space-create --dry-run` documented itself as "plan only; change nothing", but the
+  flag was honoured only by the gate-editing steps. `step_directory`, `step_scaffold`,
+  `step_workspace`, `step_tab` and `step_launch` still ran, so a cautious operator asking what a
+  create would do got a half-built space, a herdr workspace, a renamed tab and a live lane.
+  `destroy --dry-run` had the same shape: it closed workspaces, removed the mirror and could
+  rmtree the space directory.
+- **Change:** one `Space.dry` flag gates every writer. Each mutating step has a read-only planning
+  branch that prints the exact paths, resolved template, workspace label/path, tab label and launch
+  line it WOULD produce; `completed()` does not persist the state document in a dry run, so the
+  ordering guard still works in memory while the state file stays untouched; `report_dry_run()`
+  prints the summary and exits 0. `destroy --dry-run` reports "would close/remove" and performs
+  none of it. `--dry-run` remains a flag on the whole tool, not a per-step mode.
+- **Why this approach:** the plan is produced by the same resolution code the real run uses
+  (`template_facts`, `scaffold_content`, `find_workspace`, `find_tab`), so the description cannot
+  drift into a second implementation; writes are skipped where they would happen, so each step
+  still reports what it planned instead of silently succeeding. Rejected: a snapshot-and-rollback
+  wrapper (it would still create the herdr workspace and launch a lane, and a rollback can fail
+  halfway), and documenting which steps are read-only (that IS the defect).
+- **Tested:** new `DryRunTests` in `test/verify-space-create.py`, wired through the existing
+  `gate python3 ./test/verify-space-create.py` line and `test/sets.tsv` row — 5 arms: absent
+  target/state directory with zero mutating FakeHerdr calls and a plan naming every layer;
+  byte+mtime equality on a dry re-run of an existing space; template refusals still refusing; a
+  real run still creating (workspace create, tab rename, pane run; exit 3); destroy dry-run
+  closing/removing nothing. The same class fails all 5 arms against the pre-change blob when
+  `SPACE_CREATE_CLI` points at it, so the red is measured rather than asserted. Full
+  `python3 test/verify-space-create.py` = 56 tests OK; `./test/run.sh gates` green.
+- **If reverted:** `--dry-run` again creates the directory and scaffold, creates/renames the herdr
+  workspace and tab, launches a lane and writes the state file while telling the operator it
+  changed nothing; `destroy --dry-run` again closes a live workspace.
+
 ## 2026-12-08 — a workspace template is a DIRECTORY, and the CLI copies it (swarm-fhoe)
 
 - **Problem:** a template was a markdown file that only NAMED what a space needed, and the CLI

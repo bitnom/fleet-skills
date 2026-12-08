@@ -39,13 +39,15 @@ its stub. The branch is decided by SHAPE, not by name, so a caller is never brok
 changing layout.
 
 EXIT CODES
-    0   every step complete and no stub markers left (rare: only after an agent has filled them)
+    0   every step complete and no stub markers left (rare: only after an agent has filled them);
+        for --dry-run, a plan was produced (and nothing was written)
     1   refused, or a step failed; the message names the step and the live value it read
     2   usage error
     3   all steps ran and stubs remain — the NORMAL result of a create
 
 USAGE
     space-create create  <name> --dir <path> [--template T] [options]
+    space-create create  <name> --dir <path> --dry-run     (print every planned write; no write)
     space-create repair  <name> --dir <path>            (alias of create: create is idempotent)
     space-create check   <name> --dir <path>            (stub scan only)
     space-create status  <name> --dir <path>            (state + live reads)
@@ -990,6 +992,10 @@ class Space:
         self.out = out
         self.state_dir = Path(os.path.expanduser(options.state_dir))
         self.state = load_state(self.state_dir, name)
+        # ONE flag for EVERY write. A dry run is a plan, not a partial create: it must not touch
+        # files, git, herdr, beads, the mirror, the gate or this tool's own state file.
+        self.dry = bool(getattr(options, "dry_run", False))
+        self.scaffold_text = {}
         # A re-run without --template must REUSE the recorded choice, not silently downgrade it to
         # "none" and regenerate AGENTS.md around a different template. Omitting the flag means
         # "what this space already decided"; passing --template none means "no template, really".
@@ -1014,9 +1020,18 @@ class Space:
     def warn(self, message):
         self.say("  warn %s", message)
 
+    def plan(self, step, message):
+        """Name one action a real run would take. A dry run that says nothing is not a plan."""
+        self.say("  plan %-10s %s", step, message)
+
     def completed(self, step, detail=None):
-        self.state["steps"][step] = {"status": "ok", "at": now_utc(), "detail": detail or {}}
-        save_state(self.state_dir, self.state)
+        # The ordering guard reads self.done, which is in-memory either way. Only a REAL run may
+        # persist the state document: writing it in a dry run would be a write, and the first
+        # plan would then be indistinguishable from a repaired create on the next run.
+        status = "dry-run" if self.dry else "ok"
+        self.state["steps"][step] = {"status": status, "at": now_utc(), "detail": detail or {}}
+        if not self.dry:
+            save_state(self.state_dir, self.state)
         if step not in self.done:
             self.done.append(step)
 
@@ -1088,6 +1103,27 @@ class Space:
     def step_directory(self):
         step = "directory"
         self.require("preflight")
+        if self.dry:
+            existed = self.dir.exists()
+            facts = git_facts(self.dir) if existed else {"repo": False, "branch": None,
+                                                        "head": None, "dirty": None,
+                                                        "porcelain": ""}
+            actions = []
+            if not existed:
+                actions.append("create directory %s" % self.dir)
+            if not facts.get("repo"):
+                actions.append("git init %s" % self.dir)
+                actions.append("create an empty initial commit")
+            elif not facts.get("head"):
+                actions.append("create an empty initial commit")
+            for action in actions:
+                self.plan(step, "would %s" % action)
+            if not actions:
+                self.plan(step, "keep %s (already a git repository)" % self.dir)
+            self.report["directory_plan"] = {"existed": existed, "actions": actions}
+            self.report["git_after_directory"] = facts
+            self.completed(step, {"dry_run": True, "actions": actions, "git": facts})
+            return True
         created = []
         if not self.dir.exists():
             self.dir.mkdir(parents=True)
@@ -1124,6 +1160,9 @@ class Space:
         facts = template_facts(self.template)
         kind, source, payload = facts
         content = scaffold_content(self.name, self.dir, self.template, facts)
+        if self.dry:
+            return self.plan_scaffold(step, facts, content)
+        self.scaffold_text = content
         actions = {}
         for rel, text in content.items():
             path = self.dir / rel
@@ -1179,6 +1218,62 @@ class Space:
                                       else "no such template", self.template, source))
         return True
 
+    def plan_scaffold(self, step, facts, content):
+        """Plan the scaffold and template copies WITHOUT writing one byte.
+
+        Read-only by construction: scaffold_content/template_payload are pure reads, and every
+        branch below records an action instead of calling write_atomic/install_template.
+        """
+        kind, source, payload = facts
+        self.scaffold_text = content
+        actions = {}
+        for rel, text in content.items():
+            path = self.dir / rel
+            if path.exists():
+                existing = path.read_text(encoding="utf-8", errors="replace")
+                if STUB in existing:
+                    if existing == text:
+                        actions[rel] = "unchanged stub"
+                        self.plan(step, "keep %s (already ours and still a stub)" % path)
+                    else:
+                        actions[rel] = "would regenerate stub"
+                        self.plan(step, "would regenerate %s (still carries the stub marker)"
+                                  % path)
+                    continue
+                actions[rel] = "kept (agent-owned: no stub marker)"
+                self.plan(step, "keep %s (agent-owned: no %s marker)" % (path, STUB))
+                continue
+            actions[rel] = "would write"
+            self.plan(step, "would write %s" % path)
+        self.report["scaffold"] = actions
+
+        template_actions = {}
+        if kind == "dir":
+            for rel, src in template_payload(source):
+                dest = self.dir / rel
+                if dest.is_dir():
+                    template_actions[rel] = "would keep (a directory occupies this path)"
+                    continue
+                if dest.exists():
+                    try:
+                        same = filecmp.cmp(str(src), str(dest), shallow=False)
+                    except OSError:
+                        same = False
+                    template_actions[rel] = ("unchanged" if same
+                                             else "would keep (exists and differs)")
+                    continue
+                template_actions[rel] = "would write"
+                self.plan(step, "would copy template file %s to %s" % (rel, dest))
+        self.report["template"] = {"kind": kind,
+                                   "source": str(source) if source else None,
+                                   "payload": payload,
+                                   "actions": template_actions}
+        self.say("  plan %-10s template %r resolved to %s%s", step, self.template, kind,
+                 (" at %s (%d file(s))" % (source, len(payload))) if kind == "dir" else "")
+        self.completed(step, {"dry_run": True, "actions": actions,
+                              "template": self.report["template"]})
+        return True
+
     # -- step 4: herdr workspace ----------------------------------------------------------
     def step_workspace(self):
         step = "workspace"
@@ -1188,6 +1283,9 @@ class Space:
             self.completed(step, {"skipped": self.herdr_skipped})
             self.skip(step, "skipped: %s" % self.herdr_skipped)
             return False
+
+        if self.dry:
+            return self.plan_workspace(step)
 
         existing = self.herdr.find_workspace(self.name)
         if existing:
@@ -1245,6 +1343,28 @@ class Space:
                   % (ws, pane, reading["cwd"], reading["source"]))
         return True
 
+    def plan_workspace(self, step):
+        """Plan the workspace layer from READ-ONLY herdr calls."""
+        try:
+            existing = self.herdr.find_workspace(self.name)
+        except HerdrError as exc:
+            self.plan(step, "could not read the workspace list (%s); plan assumes a NEW "
+                            "workspace label %r at %s" % (exc, self.name, self.dir))
+            existing = None
+        if existing:
+            self.plan(step, "would reuse workspace %s (label %r already exists)"
+                      % (existing["workspace_id"], self.name))
+            self.state["herdr"] = {"planned": True, "workspace_id": existing["workspace_id"],
+                                   "workspace_label": self.name, "cwd": str(self.dir)}
+        else:
+            self.plan(step, "would create workspace label %r at %s" % (self.name, self.dir))
+            self.state["herdr"] = {"planned": True, "workspace_label": self.name,
+                                   "cwd": str(self.dir)}
+        self.plan(step, "the real run re-reads the root pane's cwd from its PROCESS and refuses "
+                        "a $HOME fallback before the launch; a dry run cannot perform that read")
+        self.completed(step, {"dry_run": True, "workspace": dict(self.state["herdr"])})
+        return True
+
     # -- step 5: tab ----------------------------------------------------------------------
     def step_tab(self):
         step = "tab"
@@ -1254,6 +1374,26 @@ class Space:
             self.completed(step, {"skipped": herdr_state["skipped"]})
             self.skip(step, "skipped: %s" % herdr_state["skipped"])
             return False
+        if self.dry:
+            label = self.name + LEADER_SUFFIX
+            ws = herdr_state.get("workspace_id")
+            existing = None
+            if ws:
+                try:
+                    existing = self.herdr.find_tab(ws, label)
+                except HerdrError as exc:
+                    self.plan(step, "could not read tabs (%s); plan assumes the root tab is "
+                                    "renamed to %r" % (exc, label))
+            if existing:
+                self.plan(step, "would keep tab %s, already labelled %r"
+                          % (existing["tab_id"], label))
+            else:
+                self.plan(step, "would rename the workspace's root tab to %r before any launch"
+                          % label)
+            self.state.setdefault("herdr", {})["tab_label"] = label
+            self.completed(step, {"dry_run": True, "label": label})
+            return True
+
         ws = herdr_state["workspace_id"]
         label = self.name + LEADER_SUFFIX
         tab = self.herdr.find_tab(ws, label)
@@ -1294,6 +1434,19 @@ class Space:
             self.completed(step, {"skipped": herdr_state["skipped"]})
             self.skip(step, "skipped: %s" % herdr_state["skipped"])
             return False
+        if self.dry:
+            lane = self.state["lane"]
+            command = "env %s pil" % LAUNCH_LINE
+            if getattr(self.opt, "fixture", False):
+                command += " %s=%s" % (FIXTURE_ENV, self.name)
+            self.plan(step, "would launch lane %r by sending %r to the workspace's root pane"
+                      % (lane, command))
+            self.plan(step, "would then verify the footer mode:leader profile: leader in pane "
+                            "content, and refuse the launch if it is absent or unstable")
+            self.state.setdefault("herdr", {}).update({"lane": lane, "launched": False})
+            self.completed(step, {"dry_run": True, "lane": lane, "command": command})
+            return True
+
         lane = self.state["lane"]
         pane = herdr_state["pane_id"]
 
@@ -1432,6 +1585,25 @@ class Space:
             self.completed(step, {"joined": False, "reason": reason})
             self.skip(step, "not joined: %s" % reason)
             return False
+        if self.dry:
+            beads_dir = self.dir / ".beads"
+            if beads_dir.is_dir() and (beads_dir / "metadata.json").is_file():
+                show = run(["bd", "dolt", "show"], cwd=self.dir, check=False)
+                fields = parse_bd_dolt_show(show.stdout + show.stderr)
+                if fields.get("Database") != "swarm":
+                    raise StepError(step, "%s/.beads exists but bd reports database %r, not "
+                                          "'swarm' — refusing to plan a re-init over another "
+                                          "database" % (self.dir, fields.get("Database")))
+                self.plan(step, "would reuse the existing join: Database %s, Host %s, Port %s"
+                          % (fields.get("Database"), fields.get("Host"), fields.get("Port")))
+                self.state["beads"] = {"joined": True, "reused": True, "reading": fields}
+                self.completed(step, {"dry_run": True, "joined": True, "reused": True})
+                return True
+            self.plan(step, "would join the shared database with `bd init --server --database "
+                            "swarm --stealth` in %s" % self.dir)
+            self.state["beads"] = {"joined": False, "planned": True}
+            self.completed(step, {"dry_run": True, "joined": False, "planned": True})
+            return True
         facts = git_facts(self.dir)
         if not facts["repo"]:
             reason = "%s is not a git repository, so --stealth has no .git/info/exclude to write " \
@@ -1526,6 +1698,8 @@ class Space:
             self.skip(step, "skipped: %s" % reason)
             return False
         mirror = repo / "home" / rel
+        if self.dry:
+            return self.plan_mirror(step, mirror, rel)
         actions = {}
         for name in SCAFFOLD_FILES:
             live = self.dir / name
@@ -1556,6 +1730,41 @@ class Space:
             mirror, written,
             sum(1 for a in actions.values() if a == "identical"),
             sum(1 for a in actions.values() if a.startswith("diverged"))))
+        return True
+
+    def plan_mirror(self, step, mirror, rel):
+        """Plan the home/ mirror without writing it.
+
+        On a fresh dry run the live scaffold does not exist yet, so the PLANNED scaffold text is
+        what would be copied. Reading the live file only is not a plan: it would report "absent
+        live" for all five files and understate what a real run does.
+        """
+        actions = {}
+        for name in SCAFFOLD_FILES:
+            live = self.dir / name
+            target = mirror / name
+            if live.is_file():
+                live_text = live.read_text(encoding="utf-8", errors="replace")
+            else:
+                live_text = self.scaffold_text.get(name)
+            if live_text is None:
+                actions[name] = "absent live"
+                continue
+            target_exists = target.is_file()
+            if target_exists and target.read_bytes() == live_text.encode("utf-8"):
+                actions[name] = "identical"
+                self.plan(step, "keep %s (already identical)" % target)
+                continue
+            if target_exists and STUB not in live_text:
+                actions[name] = "diverged (live edited, mirror stale) — left for a person"
+                self.warn("home/%s/%s diverges: the live file has been edited (no stub marker) "
+                          "and the mirror is stale. A dry run will not copy in either direction."
+                          % (rel, name))
+                continue
+            actions[name] = "would mirror"
+            self.plan(step, "would mirror %s to %s" % (live, target))
+        self.report["mirror"] = {"path": str(mirror), "actions": actions}
+        self.completed(step, {"dry_run": True, "path": str(mirror), "actions": actions})
         return True
 
     # -- step 9: register -----------------------------------------------------------------
@@ -1657,9 +1866,55 @@ class Space:
             self.say("  state: %s (re-run `space-create create %s --dir %s` to repair; it is "
                      "idempotent)", state_path(self.state_dir, self.name), self.name, self.dir)
             return EXIT_ERROR
+        if self.dry:
+            return self.report_dry_run()
         return self.report_and_finish()
 
+    def report_dry_run(self):
+        """Say what WOULD happen, and state plainly that nothing did."""
+        self.say("")
+        self.say("dry-run: nothing was written — no directory, scaffold file, git repository, "
+                 "workspace, tab, lane, beads join, mirror file, gate edit or state file.")
+        self.say("plan:")
+        self.say("  dir      %s%s", self.dir,
+                 "" if self.dir.exists() else " (does not exist; would be created)")
+        tpl = self.report.get("template") or {}
+        if tpl.get("kind") == "dir":
+            self.say("  template %r → %s (%d file(s), copied into the space root)",
+                     self.template, tpl.get("source"), len(tpl.get("payload") or []))
+        elif tpl.get("kind") in (None, "none"):
+            self.say("  template no template chosen")
+        else:
+            self.say("  template %r → %s (%s; NOT installed)", self.template,
+                     tpl.get("source"), tpl.get("kind"))
+        files = self.report.get("files") or {}
+        planned = [name for name, info in files.items() if not info.get("sha256")]
+        if planned:
+            self.say("  files    would create: %s", ", ".join(planned))
+        herdr_state = self.state.get("herdr") or {}
+        if herdr_state.get("skipped"):
+            self.say("  herdr    skipped: %s", herdr_state["skipped"])
+        elif herdr_state.get("planned"):
+            self.say("  herdr    workspace label %r at %s; tab %r; lane %r",
+                     herdr_state.get("workspace_label"), herdr_state.get("cwd"),
+                     self.name + LEADER_SUFFIX, self.state.get("lane"))
+        beads = self.state.get("beads") or {}
+        self.say("  beads    %s", "would join the shared database" if beads.get("planned")
+                 else "already joined" if beads.get("joined") else beads.get("reason", "no attempt"))
+        mirror = self.report.get("mirror") or {}
+        if mirror.get("path"):
+            self.say("  mirror   %s", mirror["path"])
+        gate = self.report.get("gate") or {}
+        if gate.get("reg"):
+            self.say("  gate     would register %r in BOTH lists of %s", self.name,
+                     gate["reg"]["gate"])
+        self.say("")
+        self.say("Re-run without --dry-run to perform it.")
+        return EXIT_OK
+
     def save_partial(self):
+        if self.dry:
+            return
         try:
             save_state(self.state_dir, self.state)
         except Exception:  # state is a convenience; never mask the real failure
@@ -1787,13 +2042,20 @@ class Space:
                 # closing the tab first destroys.
                 worktree = next((w for w in self.herdr.worktree_list()
                                  if w.get("open_workspace_id") == ws), None)
-                if worktree:
-                    self.note("destroy", "workspace %s is worktree-backed (%s); removing the "
-                                         "worktree FIRST, while the workspace id still exists"
-                              % (ws, worktree.get("path")))
-                    self.herdr.worktree_remove(ws)
-                self.herdr.workspace_close(ws)
-                self.note("destroy", "closed workspace %s" % ws)
+                if self.opt.dry_run:
+                    if worktree:
+                        self.note("destroy", "would remove worktree-backed workspace %s (%s) "
+                                             "FIRST, while the workspace id still exists"
+                                  % (ws, worktree.get("path")))
+                    self.note("destroy", "would close workspace %s" % ws)
+                else:
+                    if worktree:
+                        self.note("destroy", "workspace %s is worktree-backed (%s); removing "
+                                             "the worktree FIRST, while the workspace id still "
+                                             "exists" % (ws, worktree.get("path")))
+                        self.herdr.worktree_remove(ws)
+                    self.herdr.workspace_close(ws)
+                    self.note("destroy", "closed workspace %s" % ws)
             else:
                 self.say("  kept destroy    no workspace labelled %r", self.name)
             report["workspace_after"] = [
@@ -1830,21 +2092,29 @@ class Space:
                 self.name))
             mirror = repo / "home" / rel
             if mirror.is_dir():
-                shutil.rmtree(mirror)
-                self.note("destroy", "removed mirror %s" % mirror)
+                if self.opt.dry_run:
+                    self.note("destroy", "would remove mirror %s" % mirror)
+                else:
+                    shutil.rmtree(mirror)
+                    self.note("destroy", "removed mirror %s" % mirror)
             report["gate"] = gate_report
 
         if self.opt.purge_dir:
             if self.dir.is_dir():
-                shutil.rmtree(self.dir)
-                self.note("destroy", "removed %s" % self.dir)
-            report["dir_removed"] = not self.dir.exists()
+                if self.opt.dry_run:
+                    self.note("destroy", "would remove %s" % self.dir)
+                else:
+                    shutil.rmtree(self.dir)
+                    self.note("destroy", "removed %s" % self.dir)
+            report["dir_removed"] = False if self.opt.dry_run else not self.dir.exists()
         else:
             self.say("  kept destroy    %s left in place (pass --purge-dir to remove it)", self.dir)
 
         state_file = state_path(self.state_dir, self.name)
-        if self.opt.purge_dir and state_file.is_file():
+        if self.opt.purge_dir and state_file.is_file() and not self.opt.dry_run:
             state_file.unlink()
+        if self.opt.dry_run:
+            self.say("dry-run: nothing was closed, removed or rewritten.")
         self.say("")
         self.say("workspace list before: %s", json.dumps(report["workspace_before"]))
         self.say("workspace list after:  %s", json.dumps(report["workspace_after"]))
@@ -1890,7 +2160,10 @@ def build_parser():
         p.add_argument("--repo-root", default=None,
                        help="the yellowstone checkout that holds test/verify-space-scaffold.sh")
         p.add_argument("--json", action="store_true", help="print the state document at the end")
-        p.add_argument("--dry-run", action="store_true", help="plan only; change nothing")
+        p.add_argument("--dry-run", action="store_true",
+                       help="plan EVERY step and change nothing; prints the paths, template, "
+                            "workspace, tab and lane it would create (exit 0 when a plan was "
+                            "produced)")
         if template:
             p.add_argument("--template", default=None,
                            help="a workspace type. A DIRECTORY of that name under "

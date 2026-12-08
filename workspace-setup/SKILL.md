@@ -14,10 +14,21 @@ CLI enforces at runtime; reading it is how you know what it is doing and what is
 
 ```bash
 space-create create <name> --dir <path> [--template <type>]     # exit 3 = stubs remain (normal)
+space-create create <name> --dir <path> --dry-run                # print the plan; write nothing
 space-create check  <name> --dir <path>                         # 3 stubs remain · 0 filled
 space-create status <name> --dir <path>                         # state + live reads
 space-create destroy <name> --dir <path> [--purge-dir]          # teardown, in the order that works
 ```
+
+`--dry-run` is ONE flag for EVERY write, and it applies to `create`/`repair` and `destroy`. It
+prints the directory and git actions, every scaffold and template path, the resolved template, the
+workspace label and path, the tab label and the lane it would launch — and it performs none of them:
+no directory, no scaffold, no `git init`, no workspace/tab/lane, no beads join, no home/ mirror, no
+gate edit and no state file. It exits 0 when a plan was produced. The acceptance in
+`test/verify-space-create.py` counts what the fake transport was asked to do and what the filesystem
+holds, because "the tool says it changed nothing" is not evidence. Do not simplify the flag back to
+covering only some steps: a dry run that writes is worse than no flag, since it turns caution into a
+partial mutation — the same shape as a gate with no failure condition before the destructive step.
 
 The script is `space-create` in this skill directory. Install it by symlink so the checkout stays
 resolvable — `ln -sf <yellowstone>/src/skills/fleet-skills/workspace-setup/space-create

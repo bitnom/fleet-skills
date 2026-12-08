@@ -117,14 +117,17 @@ when `--template` is omitted (omitting the flag means "what this space already d
 Exit **3** means "every step ran, and judgement remains". That is the normal result of a create,
 not a failure. Two distinct kinds of stub, and both are named in the output:
 
-1. **Space-specific judgement.** `AGENTS.md` carries four stubs (what the space is, its boundary,
-   the claim it will not let a lane round up, and the template) and each mode file's
-   `systemPrompt` is a stub. Write them yourself; the CLI will not.
-2. **Template installation.** `~/.overlord/workspace-templates/*.md` are markdown **lists** —
-   skills, assets and caveats per type of workspace, organised by engine and discipline. The CLI
-   records *which* type you chose and names the file, and installs nothing, because installing is
-   a separate agent-executed step and claiming it would be a false success — worse than the manual
-   step it replaced.
+1. **Space-specific judgement.** `AGENTS.md` carries three stubs (what the space is, its boundary,
+   and the claim it will not let a lane round up) — four when no directory template was installed,
+   because the template section is then a stub too — and each mode file's `systemPrompt` is a stub.
+   Write them yourself; the CLI will not.
+2. **The template's files vs its skills.** A template is a **directory** per type
+   (`~/.overlord/workspace-templates/<type>/`), and the CLI **copies its contents** into the new
+   space root — `README.md`, plus any `skills/`, `scripts/`, `config/` and seed files — preserving
+   relative paths and never overwriting a file that already exists and differs. What it cannot
+   install is the **skills its `README.md` lists**: that is a separate agent-executed step, and
+   claiming a name equals an install would be a false success — worse than the manual step it
+   replaced. A legacy `<type>.md` still resolves, and still gets the old stub: named, not installed.
 
 ### Filling them
 

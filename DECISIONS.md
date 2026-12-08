@@ -12,7 +12,34 @@ append an entry after landing a change. A few lines per entry, not an essay.
 - **Tested:** what it was tested against, and what happened
 - **If reverted:** what breaks
 
-## Entries
+## 2026-12-08 — a workspace template is a DIRECTORY, and the CLI copies it (swarm-fhoe)
+
+- **Problem:** a template was a markdown file that only NAMED what a space needed, and the CLI
+  wrote a stub saying "chosen but NOT installed" — honest, but it left every space's config,
+  scripts and seed files to be recreated by hand from prose. The operator's directive: a template
+  becomes a subdirectory with a `README.md` inside, so a type can carry files, and the CLI copies
+  the whole directory.
+- **Change:** `workspace-templates/<type>/README.md` (the two existing types moved with `git mv`,
+  100% similarity), and `space-create` resolves a template by SHAPE: a directory is copied into
+  the space root preserving relative paths, never overwriting an existing differing file; a legacy
+  `<type>.md` keeps the old name-and-stub behaviour. `templates_root()` derives from
+  `home_base()`, so `$SPACE_CREATE_HOME` bounds the lookup; a template name must be one path
+  component and the set's own index (`README`) is refused; `own_paths()` adds the payload to
+  `foreign_dirty_entries`, or the second run refuses the first run's output.
+- **Why this approach:** copy-what-is-there, not install-what-is-listed — the bytes are verifiable
+  and the claim is checkable, while a listed skill is still an agent step. Rejected: making the
+  directory shape auto-install the listed skills (a name is not an install, and that is the false
+  success the stub existed to prevent); and inferring ownership with a marker file (it would have
+  to be injected into template content, corrupting a JSON config), so never-clobber is
+  unconditional and a differing file is kept and named.
+- **Tested:** `test/verify-space-create.py` 51 cases green (8 new in `TemplateTests`); run against
+  the pre-change CLI from `HEAD`, 7 fail — including the directory-copy case — so the arms are red
+  for the right reason. The canonical types install their README byte-for-byte from a COPY of the
+  repo's set inside a temp home, so no test reads live `~/.overlord`.
+  `test/verify-mirror-live.sh` gained the `workspace-templates` population and reports
+  `3 shipped/2 live-only` with rc=1 against an uninstalled machine.
+- **If reverted:** the two types go back to markdown lists, the CLI back to stubbing the template
+  layer, and a template edited here and never installed goes back to being invisible.
 
 ## 2026-12-05 — space creation is a program, not 167 lines of prose (swarm-8poi)
 

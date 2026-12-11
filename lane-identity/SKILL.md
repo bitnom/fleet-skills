@@ -49,7 +49,7 @@ Do **not** write a name into `~/.pi/agent/rooms/names.json` as a substitute for 
 
 A human participant's name lives in `~/.pi/agent/rooms/participants/<name>.json`, and that record is the **only** reservation the protocol has: a pin cannot hold a name for a human, because pins are stamped with the writing process's pid+starttime and are rejected by any process that did not write them.
 
-Check that directory before naming a tab. `claimName` returns an unowned name **unsuffixed** (`src/store.ts:415`), so a tab labelled with a human's name is claimed silently by the next lane started in it — no warning, no suffix, and two writers then share one inbox. If a lane has already taken a reserved name, that is a collision to report, not something to rename around quietly.
+Check that directory before naming a tab — and `pil` now enforces it: a derived name with a participant record is **refused at spawn** (exit 2, naming `participants/<name>.json`), and `pil --rename` onto one is refused the same way. `claimName` itself still returns an unowned name **unsuffixed** (`src/store.ts:445`), so without the pil probe a lane started by any other route would claim a human's name silently — no warning, no suffix, and two writers then share one inbox. If a lane has already taken a reserved name, that is a collision to report, not something to rename around quietly.
 
 ## Renaming a running lane
 

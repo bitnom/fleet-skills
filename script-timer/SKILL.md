@@ -28,7 +28,7 @@ when all three questions have an answer:
 1. **Where does the output go?** `StandardOutput=append:` and `StandardError=append:` to
    `~/.local/state/fleet-tasks/<name>/out.log`. One file, both streams, appended — a crash
    tail and a normal line are equally preserved.
-2. **How does a non-zero exit become visible?** `OnFailure=fleet-task-alert@%n.service`. The
+2. **How does a non-zero exit become visible?** `OnFailure=fleet-task-alert@%N.service`. The
    notifier runs `fleet-task alerted %i`, which **records** the alert (with `Result`,
    `ExecMainStatus`, the unit and the log tail) and then **tells the owning lane** through
    the same guarded delivery as agent-cron — so the message cannot land on the operator's
@@ -63,7 +63,7 @@ What it writes and enables:
     StandardError=append:…
     ExecStart=<command>
     TimeoutStartSec=<timeout>
-    OnFailure=fleet-task-alert@%n.service
+    OnFailure=fleet-task-alert@%N.service
 ~/.config/systemd/user/fleet-task-<name>.timer
     OnCalendar=… | OnUnitActiveSec=…   Persistent=true
     WantedBy=timers.target

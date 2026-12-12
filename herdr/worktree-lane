@@ -135,7 +135,7 @@ def response_value(payload: str, pointer: str | None) -> str | None:
 
 def backend_steps(backend: dict[str, Any], phase: str) -> list[tuple[str, list[str]]]:
     """The ordered (kind, argv) list a backend declares for create or remove."""
-    kinds = ("remove",) if phase == "remove" else ("create", "locate", "surface")
+    kinds = ("remove",) if phase == "remove" else ("create", "locate", "surface", "rename")
     steps: list[tuple[str, list[str]]] = []
     for kind in kinds:
         for argv in backend.get(kind) or []:
@@ -213,7 +213,7 @@ def refuse_marker_mismatch(chosen: dict[str, Any], marker: tuple[str, Path] | No
 
 def render_plan(backend: dict[str, Any], data: dict[str, Any], args: argparse.Namespace,
                 values: dict[str, str], phase: str) -> dict[str, Any]:
-    keep = {"pane_id", "path"}  # unknown until the create/locate steps run
+    keep = {"pane_id", "path", "tab_id"}  # unknown until the create/locate steps run
     steps: list[dict[str, Any]] = []
     for kind, template in backend_steps(backend, phase):
         argv = expand(template, values, keep=keep)
@@ -223,6 +223,14 @@ def render_plan(backend: dict[str, Any], data: dict[str, Any], args: argparse.Na
             argv = apply_flags(argv, backend, args, values)
         steps.append({"kind": kind, "argv": argv})
     if phase == "create":
+        # Tab rename (swarm-nvvso D) is declared as backend data above via the
+        # "rename" kind in backend_steps, ordered before this spawn: `herdr
+        # workspace create --label` names the WORKSPACE, not its tab
+        # (workspaces.rs handle_workspace_create -> set_custom_name on the
+        # workspace; tab_display_name falls back to the tab number). pil
+        # derives the lane name from the TAB label, so the surfaced tab must
+        # be renamed to the lane label before the shared spawn — the same
+        # step spawn-lane's git path already takes.
         steps.append({"kind": "spawn", "argv": expand(data["spawn"], values, keep=keep)})
     return {
         "backend": backend["id"],

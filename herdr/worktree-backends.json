@@ -30,9 +30,11 @@
       },
       "locate": [["jw", "path", "{name}"]],
       "surface": [["herdr", "workspace", "create", "--cwd", "{path}", "--label", "{label}", "--no-focus"]],
+      "rename": [["herdr", "tab", "rename", "{tab_id}", "{label}"]],
       "response": {
         "pane_id": ".result.root_pane.pane_id",
-        "workspace_id": ".result.workspace.workspace_id"
+        "workspace_id": ".result.workspace.workspace_id",
+        "tab_id": ".result.tab.tab_id"
       },
       "remove": [
         ["jw", "remove", "{name}"],

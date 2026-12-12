@@ -176,8 +176,10 @@ A git worktree and a jj workspace are two different objects with two different
 creators, but they are one flow. Drive both with the one command:
 
 ```bash
-~/.agents/skills/herdr/worktree-lane --name <unique-lane-name> [--branch <branch>] [--base <ref>] --role worker
+worktree-lane --name <unique-lane-name> [--branch <branch>] [--base <ref>] --role worker
 ```
+
+`worktree-lane` is installed on PATH at `~/.local/bin/worktree-lane` (leader installs it after landing). Before that entry exists — or on any host without it — use the full canonical path as fallback: `~/.agents/skills/herdr/worktree-lane --name <unique-lane-name> --role worker`. Both resolve to the canonical `src/skills/fleet-skills/herdr/worktree-lane` in the yellowstone tree. `spawn-lane` in worktree mode refuses rc 2 in a JJ checkout (dry-run included) and names this command; `--no-worktree` stays a plain tab.
 
 It reads the checkout's own markers, taking jj first so a colocated repo is never
 mistaken for plain git, refuses when the marker names a backend it would not use
@@ -265,6 +267,8 @@ herdr agent read reviewer --source recent-unwrapped --lines 120
 ```
 
 If a wait fails or returns `blocked`, inspect `agent get` and `agent read` before deciding what input to send. A timeout or stalled response does not prove the prompt was never delivered; do not blindly submit it again. Use the pane surface only when raw terminal control is intentional.
+
+**Prompt-once discipline:** never re-send a mutating brief on an empty or ambiguous prompt result without readback verification: an empty return, a stalled wait, or a refused prompt is not delivery evidence in either direction. Verify first — by a session marker only that brief carries, a pane read showing the result, or the spawn summary's explicit `prompted` field (`spawn-lane --json` always carries it when a prompt was requested; helper failure returns 1 with `prompted: false` and non-JSON output saying the prompt was NOT delivered). Only re-send after readback proves the first send did not land.
 
 ### Monitor the lane you delegated to — never block on `herdr agent wait`
 

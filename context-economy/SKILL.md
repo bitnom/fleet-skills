@@ -29,6 +29,13 @@ Lifetime decides the mechanism: a wait inside this session can be a `bash_bg` lo
 --on-active=…` or in `agent-cron` (a labelled prompt into this lane) — nothing scheduled
 wakes an idle session by itself, and a deterministic job belongs in `script-timer` instead.
 
+An 'armed' claim needs live-PID evidence, not a registry hit: a `jobs`/`monitor`
+registry listing is discovery only. Before saying a monitor or watch is armed, cite
+a live PID read at claim time and prove it is that watcher — `/proc/<pid>/cmdline`
+names the watched command/loop (and, for lane watchers, `/proc/<pid>/environ`
+`PI_ROOMS_NAME`/`HERDR_PANE_ID` match the claiming lane; `ps -o pid,ppid,etime,stat,comm -p <pid>` shows it alive).
+A registry-only claim is unjustified even if the loop turns out live (swarm-blkrd).
+
 Give stalled checks a ~45 s grace window, so the brief idle between a nudge and pickup does not false-fire. Print exactly one line per terminal state, carrying diagnostic state (agent status, dirty file count, timestamp, last log line) so the woken turn needs no recon round trip.
 
 Lesson this encodes: a watcher armed only on `git rev-parse HEAD` changing sat silent for 40 minutes while a delegated agent went `idle` with 13 uncommitted files, and the operator spotted the dead lane first.

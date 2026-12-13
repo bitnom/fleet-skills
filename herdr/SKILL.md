@@ -209,7 +209,9 @@ exception because the lane then has no branch and no isolated tree of its own:
 its edits land in a checkout other lanes share, so they cannot be attributed to a
 branch, reviewed as a diff against a base, or discarded by removing a worktree.
 Never choose it for a directory Git tracks, and do not create a workspace tab as
-a shortcut when a worktree would do. The naming, focus, and launch rules above
+a shortcut when a worktree would do. Load the `delegation` skill before any
+spawn; a worker tab here needs its justification recorded in the brief, on the
+bead, and via `spawn-lane --parent-tab-justification`. The naming, focus, and launch rules above
 apply unchanged; only the creation command differs:
 
 ```bash

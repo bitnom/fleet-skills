@@ -376,3 +376,11 @@ append an entry after landing a change. A few lines per entry, not an essay.
   passes after. Existing `test/verify-worktree-lane-instruction.sh` still passes.
 - **If reverted:** the jj path again has no discoverable entry point from the skill, and a leader
   in a jj project again creates a git worktree that jj cannot see, with nothing reported.
+
+## 2026-12-13 — new `delegation` skill: the delegation procedure in one place (swarm-8fiiq)
+
+- **Problem:** there was no delegation skill. The spawn procedure lived inline in the global leader mode, the executor-claim and brief-readback rules lived in beads/rooms/prompt-watch surfaces, and the non-git tab exception was loose and unrecorded.
+- **Change:** new skill at `src/skills/fleet-skills/delegation/SKILL.md` (house frontmatter): load before any delegation; tree created through herdr before the lane exists (`spawn-lane --role worker` default, JJ via `worktree-lane`); explicit role/profile launch; brief read back from the lane's own session; executor self-claims (`BEADS_ACTOR=<lane> bd update <id> --claim`) and heartbeats, leader lands and closes; the one narrow parent-tab exception with recorded justification. Manifest row in `skills/skills.tsv`, README row, one pointer line in the herdr skill's exception section, and a `delegation` entry in the leader profile's skills list is a live-install step for the leader (profile files are live-only).
+- **Why this approach:** the modes carry the mandatory-load pointer; the skill carries the detail, so neither surface duplicates the other. Rejected: expanding the mode text further (25 KB already; a second copy to reconcile).
+- **Tested:** `test/verify-delegation-guard.py` A-skill arm (frontmatter + procedure needles, mutation-proved) green in the worktree; `test/verify-worktree-lane-instruction.sh` still green. Symlink into `~/.agents/skills/` and the profile entry are leader live-install steps, not done from the worktree.
+- **If reverted:** delegation procedure scatters back into mode prose, and the leader-mode pointer dangles at a missing skill (the guard fails, naming it).

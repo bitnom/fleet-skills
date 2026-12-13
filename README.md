@@ -33,6 +33,7 @@ ln -sfn ~/Code/fleet-skills/<name> ~/.agents/skills/<name>
 | `herdr` | `~/.agents/skills/herdr` |
 | `beads` | `~/.agents/skills/beads` |
 | `lane-identity` | `~/.agents/skills/lane-identity` |
+| `delegation` | `~/.agents/skills/delegation` |
 | `pi-goal-contracts` | `~/.agents/skills/pi-goal-contracts` |
 | `pi-rooms-protocol` | `~/.agents/skills/pi-rooms-protocol` |
 | `context-economy` | `~/.agents/skills/context-economy` |
@@ -128,7 +129,7 @@ not a directory-wide exemption for fleet skills.
 ## Verifying the whole arrangement
 
 ```bash
-for s in beads lane-identity pi-goal-contracts pi-rooms-protocol context-economy \
+for s in beads delegation lane-identity pi-goal-contracts pi-rooms-protocol context-economy \
          pi-hermes-memory-usage pi-persist-usage agent-cron script-timer overlord-operations; do
   printf '%-26s %s\n' "$s" "$(readlink -f ~/.agents/skills/$s/SKILL.md || echo BROKEN)"
 done

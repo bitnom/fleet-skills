@@ -144,17 +144,19 @@ bd show <id>
 bd update <id> --claim
 ```
 
-4. Create durable follow-up work when implementation reveals new tasks — **with the label, always:**
+4. Create durable follow-up work when implementation reveals new tasks — **with the label, always, and state the deployment requirement:** in the description say whether deployment applies (`Deployment: applies — <target surface>; verify: <live check>` or `Deployment: n/a`):
 
 ```bash
 bd create "Short title" --labels project:<w-id> --description="Why this exists and what needs to be done" --type=task --priority=2
 ```
 
-5. Close completed work:
+5. Close completed work **only when deployed + live-verified where deployment applies** — landed/merged/pushed alone never closes a deployable bead (reported is not verified):
 
 ```bash
 bd close <id> --reason="Completed"
 ```
+
+Where `Deployment: applies`, the close reason cites the live verification (the surface read, not the commit); a bead whose deployment is pending stays open even when its code has landed.
 
 ### Before you brief: is it already landed?
 

@@ -377,6 +377,7 @@ append an entry after landing a change. A few lines per entry, not an essay.
 - **If reverted:** the jj path again has no discoverable entry point from the skill, and a leader
   in a jj project again creates a git worktree that jj cannot see, with nothing reported.
 
+
 ## 2026-12-13 — new `delegation` skill: the delegation procedure in one place (swarm-8fiiq)
 
 - **Problem:** there was no delegation skill. The spawn procedure lived inline in the global leader mode, the executor-claim and brief-readback rules lived in beads/rooms/prompt-watch surfaces, and the non-git tab exception was loose and unrecorded.
@@ -384,3 +385,10 @@ append an entry after landing a change. A few lines per entry, not an essay.
 - **Why this approach:** the modes carry the mandatory-load pointer; the skill carries the detail, so neither surface duplicates the other. Rejected: expanding the mode text further (25 KB already; a second copy to reconcile).
 - **Tested:** `test/verify-delegation-guard.py` A-skill arm (frontmatter + procedure needles, mutation-proved) green in the worktree; `test/verify-worktree-lane-instruction.sh` still green. Symlink into `~/.agents/skills/` and the profile entry are leader live-install steps, not done from the worktree.
 - **If reverted:** delegation procedure scatters back into mode prose, and the leader-mode pointer dangles at a missing skill (the guard fails, naming it).
+## 2026-12-13 — space-create writes mode prompts to sibling .md files (swarm-dx0st MODEMD-20261213)
+
+- **Problem:** `space-create` generated `.pi/modes/{leader,worker}.json` with the stub prompt inline (`systemPrompt`, six keys). The fleet decision (2026-12-12) is that JSON must not carry `systemPrompt`; prompts live in the sibling `.md` pi-modes reads. A generator still writing inline would seed every new space in the old shape.
+- **Change:** `mode_json` now writes the five-key JSON (`schemaVersion`, `key`, `label`, `description`, `promptStrategy`); the stub prompt is emitted as `.pi/modes/{leader,worker}.md` by `scaffold_content`, and both `.md` files joined `SCAFFOLD_FILES` (the stub scanner, mirror actions and report cover them, so an unfilled `.md` stub still blocks). `MODE_KEYS` is the five-key tuple; the stub text itself now names the five-key shape. Existing spaces are untouched — only new scaffolds change shape.
+- **Why:** one storage rule everywhere; the loader reads the sibling, so generated spaces load with no migration step. Rejected: writing both shapes (the loader refuses a prompt in both places).
+- **Tested:** `test/verify-space-create.py` 56 tests OK after updating its mode-shape assertions (five keys, no `systemPrompt` key, stub marker in the `.md`).
+- **If reverted:** new spaces again seed inline prompts; pi-modes still loads them (legacy inline is valid), but the fleet-wide no-inline rule is broken at the source. Note: this change rides the fleet-skills subrepo — it needs the usual push-master/pull-pin sequence to publish.

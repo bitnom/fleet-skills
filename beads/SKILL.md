@@ -144,7 +144,7 @@ bd show <id>
 bd update <id> --claim
 ```
 
-4. Create durable follow-up work when implementation reveals new tasks — **with the label, always, and state the deployment requirement:** in the description say whether deployment applies (`Deployment: applies — <target surface>; verify: <live check>` or `Deployment: n/a`):
+4. Create durable follow-up work when implementation reveals new tasks — **with the label, always, and state the deployment requirement:** in the description say whether deployment applies (`Deployment: applies — <target surface>; verify: <live check>` or `Deployment: n/a`); on a Tom-facing surface the verify names the user path to exercise (load + submit, or the exact user surface):
 
 ```bash
 bd create "Short title" --labels project:<w-id> --description="Why this exists and what needs to be done" --type=task --priority=2
@@ -156,7 +156,7 @@ bd create "Short title" --labels project:<w-id> --description="Why this exists a
 bd close <id> --reason="Completed"
 ```
 
-Where `Deployment: applies`, the close reason cites the live verification (the surface read, not the commit); a bead whose deployment is pending stays open even when its code has landed.
+Where `Deployment: applies`, the close reason cites the live verification (the surface read, not the commit); a bead whose deployment is pending stays open even when its code has landed. On a Tom-facing (user-facing) surface the live verification is the actual user path exercised end to end — load + submit, or the exact surface the user touches — never only an empty-body probe, a host test, or gate green: those can all pass while the user path is broken (blank page, wrong-origin submit, undelivered answer; swarm-78h1l).
 
 ### Before you brief: is it already landed?
 

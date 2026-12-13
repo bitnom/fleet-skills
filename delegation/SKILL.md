@@ -43,6 +43,21 @@ load, and `test/verify-delegation-guard.py` pins that requirement.
    A spawn receipt or a session's byte size proves nothing. See the prompt-once
    discipline in the `herdr` skill.
 
+   **A brief that kicks off local-model serving carries the exclusion and the
+   preflight.** Any brief starting SGLang, llama-server, ollama or a local
+   vLLM must state the server-only exclusion where the standing rule applies
+   (LFM3 local work revoked Dec 11 2026; vici server-only), and must carry a
+   preflight BEFORE any start: a read-only `proc-find` check that no local
+   serving process (sglang, llama-server, ollama) is already running, device
+   intent checked (GPU server leg vs accidental local CPU leg), and
+   RAM/VRAM/disk headroom measured. After kickoff, verify the serving process
+   is the intended server-side one and no local CPU server was started. A
+   local leg under the standing rule needs a recorded Operator/Tom exception
+   on the bead first — the Dec-13 local CPU SGLang gate burned ~4h before the
+   laptop guard stopped it (swarm-a5w9.11.2, third recurrence; swarm-a5w9.11
+   ENGINE CANNOT SERVE; swarm-j1pkb headroom warning). `test/verify-local-
+   exclusion-preflight.py` pins this text.
+
 4. **The executor claims its own bead.** The worker runs, from its own pane:
 
    ```bash

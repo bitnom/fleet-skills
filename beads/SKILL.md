@@ -144,7 +144,7 @@ bd show <id>
 bd update <id> --claim
 ```
 
-4. Create durable follow-up work when implementation reveals new tasks — **with the label, always, and state the deployment requirement:** in the description say whether deployment applies (`Deployment: applies — <target surface>; verify: <live check>` or `Deployment: n/a`); on a Tom-facing surface the verify names the user path to exercise (load + submit, or the exact user surface):
+4. Create durable follow-up work when implementation reveals new tasks — **with the label, always, and state the deployment requirement:** in the description say whether deployment applies (`Deployment: applies — <target surface>; verify: <live check>` or `Deployment: n/a`); on a Tom-facing surface the verify names the user path to exercise (load + submit, or the exact user surface). At closure this is a duty, not a courtesy (self-arm): a worker that discovers followup work creates the followup bead itself before its DONE report — never prose-only — and a design-only/verify-only closure creates its successor bead before closing and cites the successor id; a prose seam is not a successor. If the successor cannot start yet, create it and defer it with the trigger named; where there is genuinely no successor, record an explicit no-successor statement with why. The successor carries its Deployment line, labels, and the deploy-owning leader as assignee:
 
 ```bash
 bd create "Short title" --labels project:<w-id> --description="Why this exists and what needs to be done" --type=task --priority=2
@@ -157,6 +157,8 @@ bd close <id> --reason="Completed"
 ```
 
 Where `Deployment: applies`, the close reason cites the live verification (the surface read, not the commit); a bead whose deployment is pending stays open even when its code has landed. On a Tom-facing (user-facing) surface the live verification is the actual user path exercised end to end — load + submit, or the exact surface the user touches — never only an empty-body probe, a host test, or gate green: those can all pass while the user path is broken (blank page, wrong-origin submit, undelivered answer; swarm-78h1l).
+
+**Leader close gate (successor):** before closing any bead whose evidence cites a followup seam, resolve the successor id at the object (`bd show <successor-id>` must succeed). Prose-only -> create the successor bead first (as leader, or bounce to the discovering worker to self-arm it) before closing — a prose seam is not a successor. The close reason cites the successor id, or the deployed+live-verified evidence, or an explicit no-successor statement with why; a design-only closure with none of the three does not close.
 
 ### Before you brief: is it already landed?
 

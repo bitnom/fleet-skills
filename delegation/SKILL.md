@@ -70,6 +70,16 @@ load, and `test/verify-delegation-guard.py` pins that requirement.
    The leader never claims on the worker's behalf and never closes the bead — the
    leader lands, pushes, live-verifies, and only then closes.
 
+   **Worker self-arm at DONE.** A worker that discovers followup work creates
+   the followup bead itself before its DONE report (self-arm: labeled, with its
+   Deployment line stated, assignee = the deploy-owning leader, not the
+   worker) and cites the id in its report comment and DM. A prose seam is not
+   a successor — followup named only in the report prose is followup lost
+   until someone chases it. Self-arming creates no other authority: the worker
+   still never closes the parent bead and never pushes or installs beyond its
+   brief; the leader close gate resolves the successor id at the object before
+   closing.
+
 5. **Monitor and land.** Arm a wait on the lane settling (never a blocking
    `herdr agent wait`), review the artifact at its commit sha in the bead, and
    land it yourself. Verify the landing by path and by patch at the named ref,

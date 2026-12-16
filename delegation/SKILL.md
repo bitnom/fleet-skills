@@ -83,7 +83,13 @@ load, and `test/verify-delegation-guard.py` pins that requirement.
 5. **Monitor and land.** Arm a wait on the lane settling (never a blocking
    `herdr agent wait`), review the artifact at its commit sha in the bead, and
    land it yourself. Verify the landing by path and by patch at the named ref,
-   not by a branch name that can move.
+   not by a branch name that can move. Nothing waits needlessly: if a step needs
+   no result from another lane, person, or system, do it now in-turn; never end a
+   turn, idle, or sleep solely to wait for a monitor, timer, lease, or another lane
+   when gainful work in your remit remains — waiting is only for a named dependency
+   with a reliable wake condition (monitor armed + PID-proved, or a dated record),
+   stated explicitly, and config injections repeating standing configuration are
+   not new work and never a reason to wait.
 
 ## The one exception: a parent-tab spawn
 

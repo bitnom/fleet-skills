@@ -11,6 +11,56 @@ one-line brief. This skill is the procedure for putting that work into a lane
 correctly. Load it before any delegation or spawn; the leader modes require the
 load, and `test/verify-delegation-guard.py` pins that requirement.
 
+## The launch-shape preflight
+
+Before the spawn, answer the eight checks below and paste them into the brief
+as a **launch shape** record — one line per check, the label and its value.
+The brief carries the record; the lane's report does not. A launch with a
+missing answer is refused, and the refusal is cheaper than the seam.
+
+1. **Visible lane** — a named Herdr pane the operator can see, not a headless
+   process; the pane id is read back from the spawn receipt.
+2. **Worktree subspace, not a tab** — the tree comes from `herdr worktree
+   create` (or `spawn-lane --role worker`, which does it), so the workspace
+   records a linked worktree and the lane owns a branch. A plain parent tab is
+   the narrow non-Git exception, with its justification recorded in the brief
+   and on the bead before the spawn.
+3. **Files present on vici** — every path the brief names is checked on the
+   host the worker runs on (`ssh vici` when the lane is elsewhere), and a
+   missing path is fixed or named before the spawn, not discovered after it.
+4. **Cost tier matches the task** — the brief states the tier and the profile
+   that realises it (`spawn-lane --profile NAME`, `PI_PROFILE`). A high-cost
+   lane on a routine task is a defect, not a default.
+5. **Pairing or token location known before the operator taps** — if the task
+   needs the operator to pair, approve or tap, the brief names where the code,
+   token or QR lives — file path, inbox, terminal, dashboard — or states that
+   no operator interaction is required.
+6. **Bead created, ID to the lane** — the bead exists, labelled, with its
+   Deployment line, and its ID is in the brief the lane reads back. The
+   executor claims it from its own pane.
+7. **Follow-up armed** — a successor bead is created, or a named trigger, date
+   and owner recorded, before the kick-off. A prose seam is not a follow-up.
+8. **Worker verified running** — after the launch, the pane cwd is the
+   worktree root and the branch is the lane's branch, read from the pane rather
+   than assumed.
+
+The record keys are fixed, so the check is mechanical — a missing key or an
+empty value refuses the launch:
+
+```text
+visible lane:
+worktree subspace:
+files present on vici:
+cost tier:
+pairing or token:
+bead created:
+follow-up armed:
+worker verified running:
+```
+
+`test/verify-launch-shape-preflight.py` pins this text and proves the checker
+discriminates.
+
 ## The spawn, in order
 
 1. **Create the tree first.** A code-changing worker starts in a worktree that

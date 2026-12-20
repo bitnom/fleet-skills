@@ -319,6 +319,10 @@ session reporter.
 | the Markdown table shows long `unknown: ...` strings | the summary columns show the reason. Use `--full` or `--lane` for the per-field section |
 | a filter returns nothing | the expression may be parsing differently from what you meant. A filter that matches nothing is not an error |
 
+## Compaction history (`K-1`)
+
+`K-1` shows a lane's newest two compactions and the interval since the one before. `thrash: true` means the lane folded its context three times in a row with almost no regrowth between folds. The task probably needs more context than the window allows, and another fold will not fix that. `back_to_back` on one compaction means it came within five minutes of the previous one, or the lane regrew at most 10% of its window before triggering again. `absent` means no compaction is recorded for the lane. That is different from an unreadable store, which reads `error`. `--fields K-2` lists every recorded compaction, newest first.
+
 ## Where the detail lives
 
 The upstream repository holds the authoritative material, and it is the right place to read

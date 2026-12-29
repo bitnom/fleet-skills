@@ -141,6 +141,27 @@ discriminates.
    stated explicitly, and config injections repeating standing configuration are
    not new work and never a reason to wait.
 
+   **Three monitors, one lane.** The bead monitor fires on bead **closure**; the
+   lane-status monitor fires on the pane going **idle / done / blocked**. Neither
+   fires when a lane keeps `working` while making no progress — the loop the
+   Dec 28 19:23 - Dec 29 01:23 EST audit found (pass-8 P9: about eighteen
+   twenty-minute timer checks in six hours against one looping lane). Arm the
+   progress-delta monitor for that case:
+
+   ```bash
+   muse monitor add \
+     --when "/usr/bin/python3 /home/bitnom/.overlord/tools/progress-delta.py --bead <bead> --lane <pane> --watch <absolute-worktree-path> --interval 2700 --state-dir /home/bitnom/.local/state/progress-delta" \
+     --message "progress-delta: no progress on <bead> while <pane> reports running" \
+     --chat 890e3920-bd5f-4bf2-bdc9-e97b224b2077 --name progress-delta-<bead> \
+     --repeat --every 60s --ttl 1d
+   ```
+
+   Every path in a `--when` command is **absolute**: the monitor daemon's `PATH`
+   does not contain `~/.local/bin`, so a bare `bd` or `herdr` in the command is a
+   silent failure waiting to happen. `docs/fleet-model/progress-delta-monitor.md`
+   has the full arming, the interval choice and its measured basis, and how to
+   read the monitor back.
+
 ## The one exception: a parent-tab spawn
 
 A worker may run as a plain tab in the parent workspace only where no worktree

@@ -11,8 +11,8 @@ reload that must be one motion with its edit, a restart for a package set or
 an environment. The standing grant from the operator is: pause **any or all
 eligible lanes the work actually needs, without asking the operator first**,
 and put every one of them back afterwards. Prefer a lane's own stop boundary
-when it is already at hand; when the work needs the lane stopped, do not wait
-indefinitely for idle.
+when it is already at hand; when the work needs the lane stopped, keep any wait
+for idle bounded.
 
 The mandate to pause a lane is shared with overlord. This procedure is the
 harness lane's — snapshot before, verify after, coordinate with overlord —

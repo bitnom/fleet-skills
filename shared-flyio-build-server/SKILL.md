@@ -582,8 +582,8 @@ resolves without compiling.
 
 **C/C++ crates dominate build time.** `librocksdb-sys` alone took over ten
 minutes. A first build on a fresh volume is 20–40 minutes; later ones are
-minutes. Do not conclude the server is broken from a slow build — check it is
-still `Compiling`, and watch `ps` on the box.
+minutes. Treat slowness alone as inconclusive. Check that the build is
+still `Compiling` and watch `ps` on the box.
 
 **Debian's bookworm has a different toolchain layout from Alpine**, and bindgen
 reaches libclang by dlopen. `LIBCLANG_PATH` is set in the shared cargo config

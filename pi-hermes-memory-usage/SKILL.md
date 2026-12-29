@@ -5,7 +5,7 @@ description: How to use pi-hermes-memory on this machine — policy-only retriev
 
 # pi-hermes-memory usage
 
-Installed globally on pi. Memory is **retrieved, not injected** (`policy-only`), so do not assume it is in the prompt.
+Installed globally on pi. Memory is **retrieved, not injected** (`policy-only`), so retrieve it explicitly when needed.
 
 ## Look before you assume
 
@@ -19,11 +19,11 @@ memory_search(query, target?)    # user | memory | failure | project
   target=failure  → lessons, corrections, tool quirks
 ```
 
-Use `category` only to narrow failure/lesson searches (`failure`, `correction`, `insight`, `preference`, `convention`, `tool-quirk`). Do not use memory search for generic questions where durable memory would not help.
+Use `category` only to narrow failure/lesson searches (`failure`, `correction`, `insight`, `preference`, `convention`, `tool-quirk`). Skip memory search for generic questions where durable memory would not help.
 
 ## Save proactively
 
-Do not wait to be asked. Worth saving:
+Save these proactively, even without a request:
 
 - the operator correcting you, or saying "remember this" / "don't do that again"
 - a preference, habit, or personal detail (name, role, timezone, coding style)
@@ -35,7 +35,7 @@ Priority: **user preferences and corrections > environment facts > procedural kn
 
 Do **not** save task progress, session outcomes, completed-work logs, or temporary TODO state.
 
-## Supersede, do not duplicate
+## Supersede existing entries instead of duplicating them
 
 | Tool | Use |
 |---|---|

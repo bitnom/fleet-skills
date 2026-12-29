@@ -85,12 +85,12 @@ There is no environment-variable syntax — use `{{exec:echo $HOME}}`.
 
 Both trailing — correct. Keep it that way.
 
-## Do not
+## Choosing what to inject
 
-- **Do not put long text in a trailing item.** It is uncached and resent on every request of every tool loop in the turn.
-- **Do not use a section for a value that changes during a session.** Every change re-renders the prefix and invalidates the cache for everything after it.
+- **Keep each trailing item short.** It is uncached and resent on every request of every tool loop in the turn.
+- **Reserve sections for values that stay stable throughout the session.** Every change re-renders the prefix and invalidates the cache for everything after it.
 - **Do not inject `bd prime`, memory output, or anything that changes per-turn into a section.** Memories change on every `bd remember`; a change near the front invalidates everything after it. On-demand tool results are appended, so they never touch the prefix — that is the correct place for changing content.
-- **Do not assume `current_datetime` is required.** It is an ordinary item; deleting it only removes the clock.
+- **Treat `current_datetime` as optional.** It is an ordinary item; deleting it only removes the clock.
 - **Do not flip the switch to quiet one item down.** The switch silences every lane at once — the clock, the section, and anything another extension contributed. Edit the item instead.
 
 ## Related prompt surfaces

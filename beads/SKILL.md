@@ -110,7 +110,7 @@ bd list --label project:<w-id> --status=in_progress
 ```
 
 Bare `bd ready` is the fleet, not your space (85 ready beads across 20 spaces when this was
-written). Read it deliberately, never by accident.
+written). Read the full list only when you intend to review the whole fleet.
 
 **When you state a bead count, state the command that produced it.** Two `bd` verbs answer "how
 many" differently here, and the wider one is the one that looks canonical:
@@ -271,7 +271,7 @@ Beads link in three ways. They are all rows in the `dependencies` table, disting
 
   Note: `relates_to` exists in the CLI but had never been used in this fleet (zero rows as of 2026-11-30) — it is available, not yet proven in practice.
 
-**Which link to use:** parent/child when one bead is a sub-task of another; blocks when one bead cannot proceed until another is done; relates_to when two beads are connected but neither blocks nor contains the other. Do not use parent/child for "related to" — that creates a false hierarchy.
+**Which link to use:** parent/child when one bead is a sub-task of another; blocks when one bead cannot proceed until another is done; relates_to when two beads are connected but neither blocks nor contains the other. Reserve parent/child for actual sub-tasks; using it for peers creates a false hierarchy.
 
 **Two beads about ONE defect: dependency, not parenting.** The test is whether they share a *deliverable* or a *defect with an order between two ends of it*. Parent/child says one bead is part of the other, so **closing the parent waits on the child** — the wrong shape when the second bead is downstream of the first, because it inverts the order every later close follows. A blocks-dependency expresses order and leaves each bead with its own owner. Measured 2026-12-08 (`swarm-4nny` the mirror-gate half + `swarm-clp3` the installer half of one undeployed-file defect): parenting would have made closing the gate bead wait on installer work that the gate must verify first. Use `bd dep add <downstream> <upstream>` and state the boundary in a comment on **both** beads so one defect never gets two workers with one owner each.
 
@@ -287,7 +287,7 @@ Use Beads for:
 - work that must survive thread reset, compaction, or handoff
 - status that another person or agent should be able to resume
 
-Use agent-local planning tools only for the current turn's execution checklist. Do not treat them as shared project state.
+Use agent-local planning tools only for the current turn's execution checklist. Keep shared project state in Beads.
 
 ## bdi pane join (bead ↔ lane)
 
@@ -335,7 +335,7 @@ Audit the whole fleet with `~/.overlord/tools/join-audit.py`; run the reconciler
 
 ## Rules
 
-- Do not create markdown TODO files as the source of truth when Beads is available.
+- When Beads is available, use it as the source of truth instead of Markdown TODO files.
 - Do not use `bd edit`; it opens an interactive editor. Use `bd update` flags instead.
 - Prefer `--json` when parsing `bd` output programmatically.
 - If hooks are installed, `bd prime` may already be injected. Run it manually when context is missing.

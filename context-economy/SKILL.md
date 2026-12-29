@@ -10,7 +10,7 @@ Every request re-reads the whole conversation, so **cost = steps × context**, n
 ## Rules
 
 1. **Recon in one pass.** Before changing anything, gather every independent fact in one step: chain labeled probes with `;` (`echo == layout ==; ls -la; echo == deps ==; head -30 requirements.txt`), or issue parallel tool calls. A second round is only for questions the first round raised. When copying a convention (DSL, schema, file format), sample two existing examples of the exact construct, not one.
-2. **Look through a keyhole.** Inspect-only commands end with a limiter: `| head -50`, `| tail -20`, `grep -m 20`, `wc -l` before contents, Read with offset/limit. If size is unknown, measure first, then read the slice you need. Read whole files only to edit them or copy verbatim. Truncating data you will transform corrupts output, so keyhole rules apply to inspection, never ingestion. If a peek was too narrow, take exactly one wider look.
+2. **Look through a keyhole.** Inspect-only commands end with a limiter: `| head -50`, `| tail -20`, `grep -m 20`, `wc -l` before contents, Read with offset/limit. If size is unknown, measure first, then read the slice you need. Read whole files only to edit them or copy verbatim. Truncating data you will transform corrupts output, so use keyhole reads only for inspection and ingest transformation inputs in full. If a peek was too narrow, take exactly one wider look.
 3. **Probe the environment once.** Test all dependencies in one probe (`python3 -c "import x, y, z"`; `command -v tool1 tool2`) and install everything missing in one command, not one traceback at a time.
 4. **Green means the task's own check.** If the task names verification commands, run them exactly as written; green = exit status zero. An environmental failure (missing package, compiler, tool) is still your failure: fix the environment and re-run. "Unrelated to my change" is not green. The same check failing twice on the same approach means the approach is wrong: name one alternative and try it before patching the next symptom. When the check passes, stop — no victory laps, no re-reading files you just wrote.
 5. **Polling is a step.** An unfinished command is no new information. If the harness returns while a command still runs, wait in large slices (30 s or more; minutes for builds and test suites). Never re-poll at 1 s intervals or send empty input to peek. Where execution blocks until completion, this costs nothing. Prefer background tasks that wake you over polling, and keep a secondary wide-interval long-poll in case the wake fails.
@@ -53,7 +53,7 @@ From a session file, sum `input + cacheRead + cacheWrite` — not `totalTokens`,
 
 Thresholds: >20% moderate, >30% moderate-high, >40% high, >50% very high. Above 50%, at a stop boundary: lane writes a continuation prompt to a `.md`, then `/compact` (mid-tranche, coherent) or `/new` (bloated, repeatedly resumed), then reads the file and continues.
 
-## Do not build what was not asked
+## Build only what was requested
 
 Never build a verification harness, test suite, or checker the task did not request. Verify stated properties with the shortest command that measures them, and spend the saved steps on the task. If saving a step risks a wrong result, spend the step: efficiency never outranks correctness, a failing check, or anything the task explicitly asks you to produce.
 

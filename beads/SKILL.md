@@ -150,6 +150,29 @@ bd update <id> --claim
 bd create "Short title" --labels project:<w-id> --description="Why this exists and what needs to be done" --type=task --priority=2
 ```
 
+**A CREATIVE DELIVERABLE DECLARES ITSELF IN THE BRIEF.** A deliverable whose quality is a
+judgement - a track, a design, a document, a piece of writing - carries a line of its own in
+the description:
+
+```
+Deliverable: creative
+```
+
+The creation path applies the `deliverable:creative` marker from that declaration, so the
+marker is a consequence of the declaration and not a mark someone has to remember to apply;
+and the close path reads the declaration as well as the label, so a bead whose label was
+removed by hand is still gated. The close of a creative deliverable is REFUSED until a Tom
+verdict is recorded on the bead:
+
+```bash
+~/.overlord/tools/record-tom-verdict <id> approved --judge tom
+```
+
+An agent's own "this is done" is done-pending-verdict, not closure: the Dec 27 2026 six-hour
+audit recorded swarm-92c3m closed on agent self-check and then reopened by Tom as not good
+enough (swarm-5nzcv, swarm-7ebic). A brief that declares nothing gets no marker, so a
+creative brief nobody classified is the gap this line closes.
+
 5. Close completed work **only when deployed + live-verified where deployment applies** — landed/merged/pushed alone never closes a deployable bead (reported is not verified):
 
 ```bash

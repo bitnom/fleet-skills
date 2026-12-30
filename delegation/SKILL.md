@@ -13,7 +13,7 @@ load, and `test/verify-delegation-guard.py` pins that requirement.
 
 ## The launch-shape preflight
 
-Before the spawn, answer the eight checks below and paste them into the brief
+Before the spawn, answer the nine checks below and paste them into the brief
 as a **launch shape** record — one line per check, the label and its value.
 The brief carries the record; the lane's report does not. A launch with a
 missing answer is refused, and the refusal is cheaper than the seam.
@@ -43,6 +43,11 @@ missing answer is refused, and the refusal is cheaper than the seam.
 8. **Worker verified running** — after the launch, the pane cwd is the
    worktree root and the branch is the lane's branch, read from the pane rather
    than assumed.
+9. **Provider route serving** — the route the lane will run on is checked before
+   the spawn (the serving canary, which sends a real inference request: a
+   health endpoint reading 200 is not a serving route), and a route that is not
+   serving is not staffed into — the work is queued with a stretched successor
+   instead.
 
 The record keys are fixed, so the check is mechanical — a missing key or an
 empty value refuses the launch:
@@ -56,6 +61,7 @@ pairing or token:
 bead created:
 follow-up armed:
 worker verified running:
+provider route serving:
 ```
 
 `test/verify-launch-shape-preflight.py` pins this text and proves the checker

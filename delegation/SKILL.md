@@ -68,8 +68,8 @@ machine-readable twin, and it is what the staffing wrapper judges: a launch miss
 is refused, with every missing part named.
 
 A bundle carries the bead id, the successor's cron id and next_run, both monitor ids, the
-space/cwd/worktree, the lane's PATH, and — for an image job — the image's entrypoint root and
-sshd:
+space/cwd/worktree, the lane's PATH, the **serving canary**, and — for an image job — the
+image's entrypoint root and sshd:
 
 ```bash
 kickoff-preflight.py --template > /tmp/bundle.json   # the skeleton
@@ -82,6 +82,23 @@ names every missing element in one refusal — the check is atomic, so a bundle 
 successor *and* a monitor is fixed once, not twice. A bead-scoped launch needs the bundle; a
 launch with no bead does not. The bundle is also cross-checked against the launch it describes,
 so a bundle naming another workspace, cwd, worktree or bead is refused under that element's name.
+
+### The serving canary
+
+The bundle's `serving_canary` block names **where the canary result is recorded**
+(`chronicle`) and **the command that re-queues the work** (`queue.command` — an argv list, with
+`{retry_at}` and `{route}` substituted, never a shell string). Before the pane is created, the
+route the lane would run on is asked whether it **serves**: a health endpoint reading 200 is not
+a serving route (the Dec 29, 2026 audit measured a route that timed out on inference while its
+health endpoint read 200), so the canary sends a real inference request and judges the answer —
+`serving`, `unavailable`, `timeout`, `error`, or `unmeasurable`. `unmeasurable` means the
+canary could not be **run**, and it is never read as `serving`.
+
+A route that is not serving is **queued** with a stretched successor (now + the bundle's
+`stretch_minutes`) and the launch is **refused** before anything is created — no pane, no tab,
+no lane. A bundle that names a route is cross-checked against the route the launch will use; a
+bundle with no canary at all is refused under that element's name. A dry run reports the refusal
+and queues nothing.
 
 A lane-status monitor addresses a **pane**, and the pane does not exist before the launch, so its
 id cannot be in a bundle written before the launch. Name the monitor without an id and set

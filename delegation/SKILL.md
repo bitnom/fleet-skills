@@ -61,6 +61,37 @@ worker verified running:
 `test/verify-launch-shape-preflight.py` pins this text and proves the checker
 discriminates.
 
+## The staffing bundle
+
+The launch-shape record above is the **brief's** view of a kick-off. The **bundle** is its
+machine-readable twin, and it is what the staffing wrapper judges: a launch missing any part of it
+is refused, with every missing part named.
+
+A bundle carries the bead id, the successor's cron id and next_run, both monitor ids, the
+space/cwd/worktree, the lane's PATH, and — for an image job — the image's entrypoint root and
+sshd:
+
+```bash
+kickoff-preflight.py --template > /tmp/bundle.json   # the skeleton
+spawn-lane --workspace <ws> --label <lane> --role worker \
+  --bead <bead> --bundle /tmp/bundle.json --prompt-file <brief>
+```
+
+`spawn-lane` refuses **before it creates anything** when the bundle is missing an element, and it
+names every missing element in one refusal — the check is atomic, so a bundle missing the
+successor *and* a monitor is fixed once, not twice. A bead-scoped launch needs the bundle; a
+launch with no bead does not. The bundle is also cross-checked against the launch it describes,
+so a bundle naming another workspace, cwd, worktree or bead is refused under that element's name.
+
+A lane-status monitor addresses a **pane**, and the pane does not exist before the launch, so its
+id cannot be in a bundle written before the launch. Name the monitor without an id and set
+`"arm_monitors": true`: the wrapper arms it at launch, reads the id back from the armed monitor,
+writes it into the bundle and records it on the bead. A bundle that cannot be sealed is a refused
+launch.
+
+`docs/fleet-model/kickoff-bundle.md` has the full bundle, every element, the verdict table and
+the refusal.
+
 ## The spawn, in order
 
 1. **Create the tree first.** A code-changing worker starts in a worktree that
@@ -161,6 +192,11 @@ discriminates.
    silent failure waiting to happen. `docs/fleet-model/progress-delta-monitor.md`
    has the full arming, the interval choice and its measured basis, and how to
    read the monitor back.
+
+   The daemon's own PATH now carries `~/.local/bin` through a systemd drop-in
+   (`~/.config/systemd/user/muse-monitor.service.d/override.conf`), so a bare
+   `bd` resolves there too — but the absolute paths stay, because the drop-in is
+   a host fact and the absolute path is a rule that travels with the recipe.
 
 ## The one exception: a parent-tab spawn
 

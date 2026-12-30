@@ -93,7 +93,14 @@ so a bundle naming another workspace, cwd, worktree or bead is refused under tha
 
 The bundle's `serving_canary` block names **where the canary result is recorded**
 (`chronicle`) and **the command that re-queues the work** (`queue.command` — an argv list, with
-`{retry_at}` and `{route}` substituted, never a shell string). Before the pane is created, the
+`{retry_at}` and `{route}` substituted, never a shell string). The standard command is
+`kickoff-queue.py --cron-id <this bundle's successor.cron_id> --at {retry_at}`: it finds the
+successor, refuses one it cannot find (naming it), and re-arms it as a one shot at the stretched
+time, keeping the successor's id, name, lane and prompt. The preflight refuses a queue command
+whose `--cron-id` is not this bundle's own successor, because re-arming somebody else's follow-up
+leaves this bead's work queued nowhere.
+
+Before the pane is created, the
 route the lane would run on is asked whether it **serves**: a health endpoint reading 200 is not
 a serving route (the Dec 29, 2026 audit measured a route that timed out on inference while its
 health endpoint read 200), so the canary sends a real inference request and judges the answer —
